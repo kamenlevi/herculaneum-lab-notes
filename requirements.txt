@@ -1,0 +1,8 @@
+numpy
+pillow
+# only for neural-engine (Mac):
+# torch
+# coremltools
+# only to read .tif layers or OME-Zarr:
+# tifffile
+# zarr

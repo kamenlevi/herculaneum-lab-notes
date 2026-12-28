@@ -1,0 +1,9 @@
+# How far a public ink label lies DOWN and RIGHT of the ink, in px of the coarse scan. Median over the pieces; no resize taken off.
+# Within one piece it varies: about 1.7 px in rows and 1.4 px in columns on PHerc 0139. 'rule' = 10 x (1 - label_um / scan_um).
+scroll	scan_um	label_um	rule_px	down_px	right_px	how
+0139	9.362	1.129	8.79	9.3	8.7	meshes; pictures of both scans compared
+0139	9.362	2.399	7.44	7.8	7.4	meshes and the match of the two scans
+0814	9.362	1.129	8.79	9.4	8.3	rule plus the rest found for 2.399 um; not measured itself
+0814	9.362	2.399	7.44	8.0	7.1	meshes and match, 14 pieces
+0500P2	9.362	2.215	7.63	7.6	7.8	meshes on 6 pieces, match on 46
+0343P	8.64	2.215	7.44	7.0	7.0	meshes of all 8 pieces, and match
