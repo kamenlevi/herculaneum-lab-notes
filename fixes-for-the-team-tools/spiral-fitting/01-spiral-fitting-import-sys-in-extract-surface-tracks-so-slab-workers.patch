@@ -1,0 +1,44 @@
+spiral-fitting: import sys in extract_surface_tracks so --slab-workers works
+
+parse_args checks sys.platform when --slab-workers > 1, but the module
+stopped importing sys in #2485. The README's parallel-slab command
+(--backend cpu --slab-workers 4 --kimimaro-parallel 1) therefore died with
+NameError on every platform before doing any work.
+
+diff --git a/spiral-fitting/extract_surface_tracks.py b/spiral-fitting/extract_surface_tracks.py
+index 39192663e..2072cf894 100644
+--- a/spiral-fitting/extract_surface_tracks.py
++++ b/spiral-fitting/extract_surface_tracks.py
+@@ -47,6 +47,7 @@ import importlib.util
+ import os
+ import pickle
+ import re
++import sys
+ 
+ import numpy as np
+ 
+diff --git a/spiral-fitting/tests/test_extract_surface_tracks.py b/spiral-fitting/tests/test_extract_surface_tracks.py
+index f9f3e8ba7..5622cbd6e 100644
+--- a/spiral-fitting/tests/test_extract_surface_tracks.py
++++ b/spiral-fitting/tests/test_extract_surface_tracks.py
+@@ -363,6 +363,20 @@ def test_gpus_with_cpu_backend_is_rejected(capsys):
+     assert '--gpus applies to the GPU backend only' in capsys.readouterr().err
+ 
+ 
++@pytest.mark.parametrize('platform', ['linux', 'darwin'])
++def test_slab_workers_check_the_platform(monkeypatch, capsys, platform):
++    # README's parallel-slab command: the platform check must answer, not raise NameError.
++    monkeypatch.setattr(sys, 'platform', platform)
++    argv = ['--predictions', 'p.zarr', '--out', 't.dbm', '--backend', 'cpu',
++            '--slab-workers', '4', '--kimimaro-parallel', '1']
++    if platform == 'linux':
++        assert est.parse_args(argv).slab_workers == 4
++    else:
++        with pytest.raises(SystemExit):
++            est.parse_args(argv)
++        assert '--slab-workers > 1 needs Linux' in capsys.readouterr().err
++
++
+ def test_import_and_parse_args_stay_lazy():
+     # A GPU-only install has no Kimimaro: importing the script and parsing its arguments must
+     # not import the CPU backend's packages (or vesuvius and PyTorch). A fresh interpreter,

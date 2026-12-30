@@ -1,0 +1,74 @@
+GridStore: report a grid file that could not be written whole
+
+GridStore::save wrote the buffer and closed the stream without looking
+at its state, so a short write (a full disk) returned normally. With
+vc_gen_normalgrids' default (no --verify-grid-save) the truncated
+temporary file was then renamed into place as a finished slice, and a
+resumed run skips slices whose file exists, so it was never redone.
+save now throws when the write or close fails.
+
+diff --git a/volume-cartographer/core/src/GridStore.cpp b/volume-cartographer/core/src/GridStore.cpp
+index 05309cbc8..152817316 100644
+--- a/volume-cartographer/core/src/GridStore.cpp
++++ b/volume-cartographer/core/src/GridStore.cpp
+@@ -463,6 +463,10 @@ public:
+         }
+         file.write(buffer.data(), buffer.size());
+         file.close();
++        if (!file) {
++            // A short write (a full disk) must not pass for a saved grid.
++            throw std::runtime_error("Failed to write file: " + path);
++        }
+ 
+         if (options.verify_reload) {
+             // 9. In-line verification by reloading the saved file
+diff --git a/volume-cartographer/core/test/test_gridstore.cpp b/volume-cartographer/core/test/test_gridstore.cpp
+index 0c24636ce..ad5442dff 100644
+--- a/volume-cartographer/core/test/test_gridstore.cpp
++++ b/volume-cartographer/core/test/test_gridstore.cpp
+@@ -11,6 +11,11 @@
+ #include <string>
+ #include <vector>
+ 
++#ifndef _WIN32
++#include <csignal>
++#include <sys/resource.h>
++#endif
++
+ using vc::core::util::GridStore;
+ 
+ namespace {
+@@ -219,3 +224,33 @@ TEST_CASE("constructor from missing file throws")
+ {
+     CHECK_THROWS(GridStore("/nonexistent/__no__/gridstore.bin"));
+ }
++
++#ifndef _WIN32
++TEST_CASE("save reports a file it could not write whole")
++{
++    // As on a full disk: no file may grow past 1 KiB while saving.
++    const auto path = tmpPath("short_write.grid");
++    std::filesystem::remove(path);
++    GridStore gs(cv::Rect(0, 0, 1000, 1000), 10);
++    for (int i = 0; i < 200; ++i) gs.add(diagonal(20, 1, 1, {i * 4, i * 4}));
++
++    rlimit saved{};
++    REQUIRE(::getrlimit(RLIMIT_FSIZE, &saved) == 0);
++    const auto previous = std::signal(SIGXFSZ, SIG_IGN);  // a failed write, not a killed process
++    rlimit limit = saved;
++    limit.rlim_cur = 1024;
++    REQUIRE(::setrlimit(RLIMIT_FSIZE, &limit) == 0);
++    bool threw = false;
++    try {
++        GridStore::SaveOptions opts;
++        opts.verify_reload = false;  // vc_gen_normalgrids' default
++        gs.save(path, opts);
++    } catch (const std::runtime_error&) {
++        threw = true;
++    }
++    ::setrlimit(RLIMIT_FSIZE, &saved);
++    std::signal(SIGXFSZ, previous);
++    CHECK(threw);
++    std::filesystem::remove(path);
++}
++#endif

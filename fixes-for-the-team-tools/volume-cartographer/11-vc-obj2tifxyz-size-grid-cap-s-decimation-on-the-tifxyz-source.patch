@@ -1,0 +1,93 @@
+vc_obj2tifxyz: size --grid-cap's decimation on the --tifxyz-source grid
+
+With --tifxyz-source the output grid has the source's sampling density
+(about uv_range * scale cells per axis), but the decimation that keeps
+it under --grid-cap was measured on the metric grid of one cell per UV
+unit: 1/scale times larger per axis (20x at the usual 0.05). The cap
+then cut the source grid ~20x per axis too far. A published segment of
+84409 grid points came back as 30 x 8 points with --grid-cap=100000
+(no decimation needed) and as 14 x 4 with --grid-cap=20000.
+
+The cap is now applied to the grid it bounds: 559 x 151 and 187 x 51
+for those two runs.
+
+diff --git a/volume-cartographer/core/src/SurfaceMeshing.cpp b/volume-cartographer/core/src/SurfaceMeshing.cpp
+index b8684951e..2614b5209 100644
+--- a/volume-cartographer/core/src/SurfaceMeshing.cpp
++++ b/volume-cartographer/core/src/SurfaceMeshing.cpp
+@@ -241,14 +241,19 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
+         return std::max(2, static_cast<int>(std::floor((n - 1) / eff)) + 1);
+     };
+ 
+-    double decim = std::max(1.0, static_cast<double>(uv_downsample));
+-    if (grid_cap_pixels > 0) {
+-        const long double raw_px = static_cast<long double>(gw_raw) * static_cast<long double>(gh_raw);
+-        if (raw_px > static_cast<long double>(grid_cap_pixels)) {
+-            const double need = std::sqrt(static_cast<double>(raw_px / static_cast<long double>(grid_cap_pixels)));
+-            decim = std::max(decim, std::ceil(need));
++    // The user decimation, raised so a gw x gh grid fits the pixel cap.
++    const auto decimation_for = [&](int gw, int gh) {
++        double d = std::max(1.0, static_cast<double>(uv_downsample));
++        if (grid_cap_pixels > 0) {
++            const long double px = static_cast<long double>(gw) * static_cast<long double>(gh);
++            if (px > static_cast<long double>(grid_cap_pixels)) {
++                const double need = std::sqrt(static_cast<double>(px / static_cast<long double>(grid_cap_pixels)));
++                d = std::max(d, std::ceil(need));
++            }
+         }
+-    }
++        return d;
++    };
++    const double decim = decimation_for(gw_raw, gh_raw);
+     const int gw_dec = apply_decimation(gw_raw, decim);
+     const int gh_dec = apply_decimation(gh_raw, decim);
+     grid_size[0] = gw_dec;
+@@ -268,9 +273,11 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
+     if (src_scale[0] > 0.f && src_scale[1] > 0.f) {
+         int gw_src = std::max(2, static_cast<int>(std::lround(uv_range[0] * src_scale[0])) + 1);
+         int gh_src = std::max(2, static_cast<int>(std::lround(uv_range[1] * src_scale[1])) + 1);
+-        // Honor any further user decimation / pixel cap on top of source density.
+-        grid_size[0] = apply_decimation(gw_src, decim);
+-        grid_size[1] = apply_decimation(gh_src, decim);
++        // Honor any further user decimation / pixel cap on top of source density
++        // (the cap measured on this grid, not on the metric one above).
++        const double src_decim = decimation_for(gw_src, gh_src);
++        grid_size[0] = apply_decimation(gw_src, src_decim);
++        grid_size[1] = apply_decimation(gh_src, src_decim);
+         // The source scale, divided by the decimation actually applied.
+         scale[0] = float(src_scale[0] * double(grid_size[0] - 1) / double(gw_src - 1));
+         scale[1] = float(src_scale[1] * double(grid_size[1] - 1) / double(gh_src - 1));
+diff --git a/volume-cartographer/core/test/test_surface_meshing.cpp b/volume-cartographer/core/test/test_surface_meshing.cpp
+index d58e449e9..3b11b180e 100644
+--- a/volume-cartographer/core/test/test_surface_meshing.cpp
++++ b/volume-cartographer/core/test/test_surface_meshing.cpp
+@@ -289,3 +289,29 @@ TEST_CASE("StepUvRasterizer skips a face without texture coordinates")
+     REQUIRE(withBad.size() == plain.size());
+     CHECK(cv::norm(withBad, plain, cv::NORM_INF) == 0);
+ }
++
++TEST_CASE("UvGridRasterizer applies --grid-cap to the source-density grid")
++{
++    // A 20 x 30 source grid of scale 0.05 (600 points), its UVs as
++    // vc_tifxyz2obj writes them: 20 UV units per cell.
++    const cv::Vec2f scale(0.05f, 0.05f);
++    const auto points = sheet(20, 30);
++    const auto grid = meshGrid(points);
++    std::vector<cv::Vec2f> uvs;
++    for (const auto& cell : grid.cells) uvs.push_back({cell[1] / scale[0], cell[0] / scale[1]});
++    std::vector<UvFace> faces;
++    for (const auto& f : grid.faces) faces.push_back({{f[0], f[1], f[2]}, {f[0], f[1], f[2]}});
++    const auto rasterize = [&](uint64_t cap) {
++        UvGridRasterizer r;
++        r.setMesh(grid.positions, uvs, faces);
++        r.setSrcScale(scale);
++        r.setGridCapPixels(cap);
++        r.determineGridDimensions(1.f);
++        std::unique_ptr<QuadSurface> s(r.createQuadSurface(1.f));
++        return s->rawPointsPtr()->size();
++    };
++    // A cap above the source's 600 points keeps the source grid.
++    CHECK(rasterize(1000) == cv::Size(30, 20));
++    // 150 points need every second row and column: 1 + floor(29 / 2), 1 + floor(19 / 2).
++    CHECK(rasterize(150) == cv::Size(15, 10));
++}

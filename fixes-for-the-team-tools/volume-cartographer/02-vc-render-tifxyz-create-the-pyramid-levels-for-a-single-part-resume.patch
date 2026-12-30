@@ -1,0 +1,39 @@
+vc_render_tifxyz: create the pyramid levels for a single-part --resume render
+
+A single-part render skipped creating zarr levels 1-5 whenever --resume
+was given, as if --pre had made them. Started with --resume on a new
+output (the natural way to run a render that may have to be restarted),
+it rendered all of level 0, then failed building the pyramid with "no
+Zarr array to write at <out>/1", before writing .zattrs. Every rerun
+with --resume skipped level 0 and failed again the same way, so the
+output could only be finished by rendering it again without --resume.
+
+Create the levels in the resumed single-part case too, from the level 0
+array on disk (createPyramidLevels without overwrite keeps the chunks of
+levels an earlier run made; the pyramid is rebuilt from level 0 after
+the render in any case). Multi-part runs still require --pre.
+
+diff --git a/volume-cartographer/apps/src/vc_render_tifxyz.cpp b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+index f2bf41a13..8cc46c28e 100644
+--- a/volume-cartographer/apps/src/vc_render_tifxyz.cpp
++++ b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+@@ -1660,9 +1660,16 @@ int main(int argc, char *argv[])
+             }
+         }
+ 
+-        // Single-part: create the pyramid datasets now; multi-part/resume: --pre created them.
+-        if (wantZarr && wantPyramid && !pre_flag && numParts <= 1 && !resumeFlag)
+-            vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
++        // Single-part: create the pyramid datasets now; multi-part: --pre created them.
++        // A resumed single-part render creates them like the level 0 it writes:
++        // one started with --resume has none yet, and the chunks of levels an
++        // earlier run created are kept (they are rebuilt below in any case).
++        if (wantZarr && wantPyramid && !pre_flag && numParts <= 1) {
++            if (resumeFlag)
++                vcr::zarr::createPyramidLevels(outFilePath, kRenderPyramid);
++            else
++                vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
++        }
+ 
+         // Each part renders a contiguous range of tile rows. With a pyramid the
+         // ranges are multiples of 32 rows, so a part builds levels 1-5 of its rows alone.

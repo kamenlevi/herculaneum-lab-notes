@@ -1,0 +1,135 @@
+vc_reader: a catalog download times out when it stalls, not when it is slow
+
+The Open Data catalog is about 20 MB of gzip. Catalog.load's 60 s timeout (and the
+15 s one volume metadata uses) bounded the whole transfer, so on a link below about
+2.7 Mbit/s (11 Mbit/s for volume metadata) the first catalog load could never finish,
+and every retry started over. The timeout now bounds the connect and a stall
+(no data for that long), as the other HTTP reads in vc_reader do.
+
+diff --git a/vc_reader/include/vc_reader/catalog.hpp b/vc_reader/include/vc_reader/catalog.hpp
+index 5780e6775..36fd99b55 100644
+--- a/vc_reader/include/vc_reader/catalog.hpp
++++ b/vc_reader/include/vc_reader/catalog.hpp
+@@ -469,7 +469,7 @@ struct CatalogLoadOptions {
+     std::filesystem::path cacheFile;
+     bool refresh = false;
+     double maxAgeSeconds = 3600;
+-    double timeoutSeconds = 60;
++    double timeoutSeconds = 60;  // connect, or go this long without data; a slow download is not cut off
+ };
+ struct CatalogLoadResult {
+     OpenDataManifest manifest;
+diff --git a/vc_reader/src/cpp/catalog_bindings.cpp b/vc_reader/src/cpp/catalog_bindings.cpp
+index d131a6faa..d5fe20b8b 100644
+--- a/vc_reader/src/cpp/catalog_bindings.cpp
++++ b/vc_reader/src/cpp/catalog_bindings.cpp
+@@ -782,7 +782,8 @@ NB_MODULE(_catalog, m) {
+     catalogClass.def("__init__", [](Catalog* self, nb::handle data, nb::handle source) { new (self) Catalog(catalogFrom(data, source)); }, nb::arg("data"), nb::arg("source") = nb::none())
+         .def_static("load", &loadCatalogFrom, nb::arg("source") = std::string(kDefaultManifestUrl), nb::kw_only(), nb::arg("cache_dir") = nb::none(), nb::arg("use_cache") = true,
+                     nb::arg("max_age") = 3600., nb::arg("refresh") = false, nb::arg("timeout") = 60.,
+-                    "Load from an http(s) URL (cached on disk) or a local file (plain or gzipped JSON).")
++                    "Load from an http(s) URL (cached on disk) or a local file (plain or gzipped JSON). "
++                    "``timeout`` is how long a download may go without receiving data.")
+         .def_static("cache_file", [](nb::handle source, nb::handle cacheDir) {
+             return catalogCacheFile(fspath(source), cacheDir.is_none() ? std::filesystem::path{} : vcr::utf8Path(fspath(cacheDir)));
+         }, nb::arg("source") = std::string(kDefaultManifestUrl), nb::arg("cache_dir") = nb::none(), "Where load caches a manifest.")
+diff --git a/vc_reader/src/cpp/catalog_io.cpp b/vc_reader/src/cpp/catalog_io.cpp
+index b9486e3ca..22b5bff44 100644
+--- a/vc_reader/src/cpp/catalog_io.cpp
++++ b/vc_reader/src/cpp/catalog_io.cpp
+@@ -4,6 +4,7 @@
+ #include "atomic_file.hpp"
+ #include "utf8_path.hpp"
+ #include <zlib.h>
++#include <cmath>
+ #include <cstdlib>
+ #include <fstream>
+ #include <chrono>
+@@ -42,7 +43,11 @@ std::string decode(std::string body) {
+ }
+ std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
+     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
+-    HttpOptions options;options.request_timeout_ms=std::max(1L,long(timeout*1000));options.retries=0;
++    // The timeout bounds a stall (and the connect), not the whole transfer: the Open Data
++    // catalog is tens of MB, which a slow link takes longer than any fixed limit to fetch.
++    HttpOptions options;options.retries=0;
++    options.connect_timeout_ms=std::min(options.connect_timeout_ms,std::max(1L,long(timeout*1000)));
++    options.stall_timeout_s=std::max(1L,long(std::ceil(timeout)));
+     auto& client=*httpClient(options);std::string body;
+     std::vector<std::pair<std::string,std::string>> headers;
+     if(!etag.empty())headers.emplace_back("If-None-Match",etag);
+diff --git a/vc_reader/tests/test_browsing.py b/vc_reader/tests/test_browsing.py
+index 3ae64ec49..1638857ac 100644
+--- a/vc_reader/tests/test_browsing.py
++++ b/vc_reader/tests/test_browsing.py
+@@ -288,3 +288,70 @@ def test_a_downloaded_catalog_loads_when_its_cache_cannot_be_written(tmp_path):
+     finally:
+         server.shutdown()
+         server.server_close()
++
++
++def test_a_catalog_download_that_keeps_arriving_is_not_cut_off(tmp_path):
++    # The Open Data catalog is about 20 MB of gzip; on a slow link it takes longer than
++    # the timeout to arrive. The timeout bounds a stalled download, not a slow one.
++    import http.server, threading, time
++    from pathlib import Path
++
++    body = (Path(__file__).resolve().parent / 'fixtures/training/catalog.json').read_bytes()
++    pieces = 30
++
++    class Handler(http.server.BaseHTTPRequestHandler):
++        def do_GET(self):
++            self.send_response(200)
++            self.send_header('Content-Length', str(len(body)))
++            self.end_headers()
++            step = -(-len(body) // pieces)
++            for start in range(0, len(body), step):
++                self.wfile.write(body[start:start + step])
++                self.wfile.flush()
++                time.sleep(0.1)
++
++        def log_message(self, *args):
++            pass
++
++    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    try:
++        started = time.monotonic()
++        c = Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json', cache_dir=tmp_path, timeout=1)
++        assert time.monotonic() - started > 1
++        assert c.samples['PHerc0009B'].id == 'PHerc0009B'
++    finally:
++        server.shutdown()
++        server.server_close()
++
++
++def test_a_stalled_catalog_download_times_out(tmp_path):
++    import http.server, threading, time
++    import pytest
++
++    release = threading.Event()
++
++    class Handler(http.server.BaseHTTPRequestHandler):
++        def do_GET(self):
++            self.send_response(200)
++            self.send_header('Content-Length', '1000')
++            self.end_headers()
++            self.wfile.write(b'{"samples": ')
++            self.wfile.flush()
++            release.wait(30)
++
++        def log_message(self, *args):
++            pass
++
++    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    try:
++        started = time.monotonic()
++        with pytest.raises(RuntimeError, match='[Tt]imeout|too slow'):
++            Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json', cache_dir=tmp_path, timeout=1)
++        # curl judges a stall by its speed over the last few seconds, so allow that window.
++        assert time.monotonic() - started < 10
++    finally:
++        release.set()
++        server.shutdown()
++        server.server_close()

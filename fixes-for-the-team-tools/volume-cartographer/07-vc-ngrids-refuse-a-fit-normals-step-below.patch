@@ -1,0 +1,53 @@
+vc_ngrids: refuse a --fit-normals step below 1
+
+--step sizes the fit's sample lattice and is divided by throughout
+run_fit_normals; 0 is an integer division by zero (SIGFPE on x86-64,
+a run that never ends on arm64, where its sample count reads "/0") and
+a negative step gives negative lattice sizes and the same runaway. The
+step is now checked before anything is read.
+
+diff --git a/volume-cartographer/apps/src/vc_ngrids.cpp b/volume-cartographer/apps/src/vc_ngrids.cpp
+index 580a175bb..62533503d 100644
+--- a/volume-cartographer/apps/src/vc_ngrids.cpp
++++ b/volume-cartographer/apps/src/vc_ngrids.cpp
+@@ -2590,6 +2590,10 @@ static int run(int argc, char** argv) {
+             out_ply = fs::path(vm["vis-normals"].as<std::string>());
+         }
+         const int step_val = vm["step"].as<int>();
++        if (step_val < 1) {
++            std::cerr << "Error: --step must be at least 1\n";
++            return 1;
++        }
+         run_fit_normals(input_dir,
+                         out_ply,
+                         crop,
+diff --git a/volume-cartographer/core/test/test_ngrid_tools_publish.cpp b/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
+index 5427bcb2a..2e18c7ecc 100644
+--- a/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
++++ b/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
+@@ -242,6 +242,25 @@ TEST_CASE("vc_ngrids --vis-ply without --crop exports the slices the directory h
+     CHECK(readFile(s.out / "streamed.log").find("needs --crop") != std::string::npos);
+ }
+ 
++TEST_CASE("vc_ngrids --fit-normals refuses a step below 1")
++{
++    // A step of 0 divided by zero (a crash, or a run that never ends).
++    Store s;
++    const fs::path local = s.scratch / "local";
++    for (const char* plane : {"xy", "xz", "yz"}) {
++        fs::create_directories(local / plane);
++        writeSection(local / plane / gridName(0));
++    }
++    std::ofstream(local / "metadata.json") << R"({"sparse-volume": 1, "spiral-step": 20.0})";
++    for (const char* step : {"0", "-4"}) {
++        const auto log = s.out / (std::string("step") + step + ".log");
++        CHECK(run("VC_NGRIDS_BIN", {"-i", local.string(), "--fit-normals", "--vis-normals", (s.out / "n.ply").string(),
++                                    "--step", step}, log, 0, 60) == 1);
++        CHECK(readFile(log).find("--step must be at least 1") != std::string::npos);
++        CHECK(!fs::exists(s.out / "n.ply"));
++    }
++}
++
+ TEST_CASE("vc_ngrids --vis-ply: a PLY that cannot be written whole is reported")
+ {
+     // Written as main always wrote it, straight into the file (taking no more

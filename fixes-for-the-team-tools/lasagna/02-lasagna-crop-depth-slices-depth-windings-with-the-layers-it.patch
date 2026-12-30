@@ -1,0 +1,76 @@
+lasagna: crop_depth slices depth_windings with the layers it keeps
+
+After winding_offset_autocrop (or a stage's legacy "auto_offset": true)
+cropped the model, params.depth_windings still had one entry per original
+layer. Every checkpoint saved afterwards failed to load ("depth_windings
+length N must match depth M"), including the final model fit2tifxyz exports.
+
+diff --git a/lasagna/model.py b/lasagna/model.py
+index 515ef6b49..c66186c92 100644
+--- a/lasagna/model.py
++++ b/lasagna/model.py
+@@ -4499,6 +4499,8 @@ class Model3D(nn.Module):
+ 			self.amp = nn.Parameter(self.amp.data[d_lo:d_hi].contiguous())
+ 			self.bias = nn.Parameter(self.bias.data[d_lo:d_hi].contiguous())
+ 
++		# Keep one winding label per remaining layer; saved checkpoints are checked against depth.
++		self.params = replace(self.params, depth_windings=tuple(self.params.depth_windings)[d_lo:d_hi])
+ 		self.depth = new_depth
+ 
+ 	def bake_arc_into_mesh(self) -> None:
+diff --git a/lasagna/tests/test_model_crop_depth.py b/lasagna/tests/test_model_crop_depth.py
+new file mode 100644
+index 000000000..20069ec53
+--- /dev/null
++++ b/lasagna/tests/test_model_crop_depth.py
+@@ -0,0 +1,50 @@
++"""Model3D.crop_depth keeps the per-layer winding labels in step with the layers."""
++from __future__ import annotations
++
++import os
++import sys
++
++import torch
++
++
++ROOT = os.path.dirname(os.path.dirname(__file__))
++if ROOT not in sys.path:
++	sys.path.insert(0, ROOT)
++
++import model as fit_model
++
++
++def _model(depth: int) -> fit_model.Model3D:
++	return fit_model.Model3D(
++		device=torch.device("cpu"),
++		depth=depth,
++		mesh_h=3,
++		mesh_w=4,
++		mesh_step=10,
++		winding_step=10,
++		subsample_mesh=1,
++		subsample_winding=1,
++		pyramid_d=False,
++	)
++
++
++def test_crop_depth_slices_depth_windings() -> None:
++	mdl = _model(5)
++	assert mdl.params.depth_windings == (0, 1, 2, 3, 4)
++	mdl.crop_depth(1, 4)
++	assert mdl.depth == 3
++	assert mdl.params.depth_windings == (1, 2, 3)
++	# What a saved checkpoint is checked against when fit2tifxyz or --model-input loads it.
++	assert fit_model._normalize_depth_windings(
++		list(mdl.params.depth_windings), depth=mdl.depth, where="test",
++	) == (1, 2, 3)
++
++
++def test_crop_depth_keeps_layers_consistent_after_a_second_crop() -> None:
++	mdl = _model(6)
++	mdl.crop_depth(2, 6)
++	mdl.crop_depth(1, 3)
++	assert mdl.depth == 2
++	assert mdl.params.depth_windings == (3, 4)
++	assert tuple(mdl.amp.shape)[0] == 2
++	assert tuple(mdl.conn_offsets.shape)[1] == 2

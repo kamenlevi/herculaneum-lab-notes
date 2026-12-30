@@ -1,0 +1,136 @@
+vc_ngrids: --vis-ply without --crop exports the slices the directory holds
+
+The help says the crop is optional and the full extent is used without
+one, but run_vis_ply then looped over every slice index from 0 to
+INT_MAX / 4 on each plane, looking each one up (a file check, and an
+entry remembered in the grid cache for every missing slice). On normal
+grids generated with the default sparse-volume 1 that is ~1.6e9
+lookups: a small directory that exports in 0.01 s with a crop was still
+running after 30 s without one, at 1.8 GB and growing, with nothing
+written to the PLY. On a streamed store every missing slice would be
+asked of the server.
+
+Without a crop the export now takes the slices whose grid files the
+plane directories hold, in the order the crop loop visits them, so its
+PLY is the one a crop around everything writes. A streamed store's
+directory holds only the slices fetched so far, so there --vis-ply
+asks for a crop instead.
+
+diff --git a/volume-cartographer/apps/src/vc_ngrids.cpp b/volume-cartographer/apps/src/vc_ngrids.cpp
+index 70af5b237..580a175bb 100644
+--- a/volume-cartographer/apps/src/vc_ngrids.cpp
++++ b/volume-cartographer/apps/src/vc_ngrids.cpp
+@@ -11,7 +11,9 @@
+ #include <thread>
+ #include <type_traits>
+ #include <vector>
++#include <algorithm>
+ #include <array>
++#include <cctype>
+ #include <random>
+ 
+ #include <unordered_map>
+@@ -1052,13 +1054,40 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
+         {2, "yz", 0, cv::Vec3b(255, 0, 0)},   // blue
+     };
+ 
++    // Without a crop, the slices whose grid files the directory holds: every
++    // slice index up to the open-ended crop would be looked up (and remembered
++    // as missing) one by one. A streamed store's directory holds only the
++    // slices fetched so far, so it needs a crop.
++    if (!crop_opt && vc::core::util::normalGridsRemoteUrl(input_dir))
++        throw std::runtime_error("--vis-ply of a streamed normal-grid store needs --crop");
++    const bool multiscale = ngv.metadata().value("format", std::string()) == "normal-grid-multiscale";
++
+     for (const auto& pc : planes) {
+-        const int crop_min = crop.min[pc.slice_axis];
+-        const int crop_max = crop.max[pc.slice_axis];
+-        int slice_start = align_down(crop_min, sparse_volume);
+-        if (slice_start < crop_min) slice_start += sparse_volume;
++        std::vector<int> slices;
++        if (crop_opt) {
++            const int crop_min = crop.min[pc.slice_axis];
++            const int crop_max = crop.max[pc.slice_axis];
++            int slice_start = align_down(crop_min, sparse_volume);
++            if (slice_start < crop_min) slice_start += sparse_volume;
++            for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume))
++                slices.push_back(slice);
++        } else {
++            fs::path dir = input_dir / pc.dir;
++            if (multiscale) dir /= std::to_string(ngv.level());
++            std::error_code ec;
++            for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
++                const fs::path& file = it->path();
++                const std::string stem = file.stem().string();
++                if (file.extension() != ".grid" || stem.empty() ||
++                    !std::all_of(stem.begin(), stem.end(), [](unsigned char ch) { return std::isdigit(ch); }))
++                    continue;
++                slices.push_back(static_cast<int>(std::lround(std::stod(stem) / ngv.coordinateScale())));
++            }
++            std::sort(slices.begin(), slices.end());
++            slices.erase(std::unique(slices.begin(), slices.end()), slices.end());
++        }
+ 
+-        for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
++        for (const int slice : slices) {
+             auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
+             if (!grid) continue;
+             add_gridstore_paths_as_ply_polylines(ply, *grid, pc.plane_idx, slice, crop, pc.color_bgr);
+diff --git a/volume-cartographer/core/test/test_ngrid_tools_publish.cpp b/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
+index 319fa1a86..5427bcb2a 100644
+--- a/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
++++ b/volume-cartographer/core/test/test_ngrid_tools_publish.cpp
+@@ -131,8 +131,10 @@ struct Store {
+ // Runs a built tool, its output kept in `log`; its exit status (-1 when it
+ // did not exit). With `maxFileBytes`, no file it writes can grow past that
+ // (its writes fail, as on a full disk); its output comes through a pipe, so
+-// the log is whole all the same.
+-int run(const char* variable, std::vector<std::string> args, const fs::path& log, rlim_t maxFileBytes = 0)
++// the log is whole all the same. With `maxCpuSeconds`, it is killed after
++// that much CPU time.
++int run(const char* variable, std::vector<std::string> args, const fs::path& log, rlim_t maxFileBytes = 0,
++        rlim_t maxCpuSeconds = 0)
+ {
+     const char* binary = std::getenv(variable);
+     REQUIRE_MESSAGE(binary != nullptr, variable << " is not set");
+@@ -150,6 +152,10 @@ int run(const char* variable, std::vector<std::string> args, const fs::path& log
+             const rlimit limit{maxFileBytes, maxFileBytes};
+             ::setrlimit(RLIMIT_FSIZE, &limit);
+         }
++        if (maxCpuSeconds) {
++            const rlimit limit{maxCpuSeconds, maxCpuSeconds};
++            ::setrlimit(RLIMIT_CPU, &limit);
++        }
+         std::vector<char*> argv;
+         for (auto& a : args) argv.push_back(a.data());
+         argv.push_back(nullptr);
+@@ -213,6 +219,29 @@ TEST_CASE("vc_ngrids --vis-ply reads its slices whole, also with range reads on"
+     CHECK(!s.leftovers());
+ }
+ 
++TEST_CASE("vc_ngrids --vis-ply without --crop exports the slices the directory holds")
++{
++    // Every slice, as normal grids are generated by default (sparse-volume 1):
++    // without a crop the export used to look up every slice index up to
++    // INT_MAX / 4 one by one, and ran for hours.
++    Store s;
++    const fs::path local = s.scratch / "local";
++    fs::create_directories(local / "xy");
++    std::ofstream(local / "metadata.json") << R"({"sparse-volume": 1, "spiral-step": 20.0})";
++    for (const int slice : {3, 4, 6}) writeSection(local / "xy" / gridName(slice));
++    const auto all = s.out / "all.ply", cropped = s.out / "cropped.ply";
++    CHECK(run("VC_NGRIDS_BIN", {"-i", local.string(), "--vis-ply", all.string()}, s.out / "all.log", 0, 60) == 0);
++    REQUIRE(run("VC_NGRIDS_BIN", {"-i", local.string(), "--vis-ply", cropped.string(), "--crop", "0", "0", "0", "8000", "8000", "7"},
++                s.out / "cropped.log") == 0);
++    CHECK(readFile(all) == readFile(cropped));
++    CHECK(readFile(all).find("element edge") != std::string::npos);
++
++    // A streamed store's directory holds only the slices fetched so far: it needs a crop.
++    const auto streamed = s.out / "streamed.ply";
++    CHECK(run("VC_NGRIDS_BIN", {"-i", s.dir.string(), "--vis-ply", streamed.string()}, s.out / "streamed.log", 0, 60) == 1);
++    CHECK(readFile(s.out / "streamed.log").find("needs --crop") != std::string::npos);
++}
++
+ TEST_CASE("vc_ngrids --vis-ply: a PLY that cannot be written whole is reported")
+ {
+     // Written as main always wrote it, straight into the file (taking no more

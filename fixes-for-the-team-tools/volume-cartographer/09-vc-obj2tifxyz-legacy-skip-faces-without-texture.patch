@@ -1,0 +1,63 @@
+vc_obj2tifxyz_legacy: skip faces without texture coordinates
+
+readUvObj gives a face corner without a vt the index -1 and keeps
+vertex indices as written. StepUvRasterizer leaves such faces out of
+its UV bounds and scale, but createQuadSurface rasterized every face,
+reading uvs[-1] (and any vertex past the file's last) out of bounds:
+an OBJ with one untextured face made vc_obj2tifxyz_legacy (and
+scripts/batch_obj2tifxyz.sh) read heap memory and write points from it.
+The rasterizer now skips those faces, as UvGridRasterizer does.
+
+diff --git a/volume-cartographer/core/src/SurfaceMeshing.cpp b/volume-cartographer/core/src/SurfaceMeshing.cpp
+index ada398003..c6d39e334 100644
+--- a/volume-cartographer/core/src/SurfaceMeshing.cpp
++++ b/volume-cartographer/core/src/SurfaceMeshing.cpp
+@@ -731,6 +731,15 @@ cv::Vec3f stepBarycentric(const cv::Vec2f& p, const cv::Vec2f& a, const cv::Vec2
+ 
+ void StepUvRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFace& face) const
+ {
++    // A face without texture coordinates (vt -1) or with an index past the
++    // file's vertices covers nothing, as in determineGridDimensions.
++    for (int k = 0; k < 3; ++k) {
++        if (face.v[k] < 0 || face.v[k] >= (int)vertices.size() ||
++            face.vt[k] < 0 || face.vt[k] >= (int)uvs.size()) {
++            return;
++        }
++    }
++
+     // Get triangle vertices and UVs
+     cv::Vec3f v0 = vertices[face.v[0]];
+     cv::Vec3f v1 = vertices[face.v[1]];
+diff --git a/volume-cartographer/core/test/test_surface_meshing.cpp b/volume-cartographer/core/test/test_surface_meshing.cpp
+index edb364a35..bfe99d52e 100644
+--- a/volume-cartographer/core/test/test_surface_meshing.cpp
++++ b/volume-cartographer/core/test/test_surface_meshing.cpp
+@@ -232,3 +232,28 @@ TEST_CASE("UvGridRasterizer keeps the points on a mesh's outer and hole edges")
+         CHECK(m(m.rows - 1, c)[0] != -1.f);
+     }
+ }
++
++TEST_CASE("StepUvRasterizer skips a face without texture coordinates")
++{
++    // vc_obj2tifxyz_legacy's rasterizer: readUvObj gives a corner without a
++    // vt the index -1, and a face may name a vertex the file does not have.
++    UvMesh mesh;
++    mesh.vertices = {{0, 0, 0}, {10, 0, 0}, {0, 10, 0}, {10, 10, 0}, {20, 20, 0}};
++    mesh.uvs = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
++    mesh.faces = {{{0, 1, 2}, {0, 1, 2}}, {{1, 3, 2}, {1, 3, 2}}};
++    const auto rasterize = [](const UvMesh& m) {
++        StepUvRasterizer r;
++        r.setMesh(m.vertices, m.uvs, m.faces);
++        r.determineGridDimensions(1.0f);
++        std::unique_ptr<QuadSurface> s(r.createQuadSurface());
++        return s->rawPointsPtr()->clone();
++    };
++    const cv::Mat_<cv::Vec3f> plain = rasterize(mesh);
++    UvMesh bad = mesh;
++    bad.faces.push_back({{3, 4, 1}, {-1, -1, -1}});
++    bad.faces.push_back({{3, 4, 1}, {3, 0, 1}});  // past the vertices only below
++    bad.faces.back().v[1] = 99;
++    const cv::Mat_<cv::Vec3f> withBad = rasterize(bad);
++    REQUIRE(withBad.size() == plain.size());
++    CHECK(cv::norm(withBad, plain, cv::NORM_INF) == 0);
++}

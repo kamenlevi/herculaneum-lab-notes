@@ -1,0 +1,80 @@
+vc_object_store: rebase external locators from a store's real directory, so a copy through a symlink keeps its files
+
+Readers resolve relative storage_ref / dataset_ref locators from the
+directory SQLite reports for a store, which has its symlinks resolved.
+Relocation (copyObjectCollection, hence Save Project As; packing;
+conversion) computed the new relative locator from the directory as the
+caller spelled it. When the destination was reached through a symlink to a
+directory at another depth, the rewritten locators pointed at a doubled,
+nonexistent path and the copy silently lost its track datasets and
+external files.
+
+The relocation test now compares the files a locator names rather than its
+spelling, and covers a copy written through such a symlink.
+
+diff --git a/vc_object_store/src/internal/RecordOverrides.cpp b/vc_object_store/src/internal/RecordOverrides.cpp
+index ef78657f6..20e8617b9 100644
+--- a/vc_object_store/src/internal/RecordOverrides.cpp
++++ b/vc_object_store/src/internal/RecordOverrides.cpp
+@@ -5,9 +5,12 @@
+ 
+ namespace vc::objects::detail {
+ namespace {
++// The directory readers resolve relative locators from: the store's real one,
++// as SQLite and packed containers name it, however the caller spelled it.
+ std::filesystem::path externalDirectory(const std::filesystem::path& path)
+ {
+-    return std::filesystem::absolute(isPackedDatabasePath(path)?packedContainerPath(path):path).lexically_normal().parent_path();
++    return std::filesystem::weakly_canonical(std::filesystem::absolute(
++        isPackedDatabasePath(path)?packedContainerPath(path):path)).parent_path();
+ }
+ }
+ std::string rebaseExternalLocator(const std::string& locator, const std::filesystem::path& source,
+diff --git a/vc_object_store/tests/cpp/test_external_locator_relocation.cpp b/vc_object_store/tests/cpp/test_external_locator_relocation.cpp
+index a3653f317..608262588 100644
+--- a/vc_object_store/tests/cpp/test_external_locator_relocation.cpp
++++ b/vc_object_store/tests/cpp/test_external_locator_relocation.cpp
+@@ -35,8 +35,9 @@ void compare(const Records& before,Records after,const fs::path& source,const fs
+             if(!old.contains(name))return;
+             const auto a=old.at(name).get<std::string>(), b=current.at(name).get<std::string>();
+             if(!a.empty()&&a.find("://")==std::string::npos&&fs::path(a).is_relative()) {
+-                require(fs::absolute(source.parent_path()/a).lexically_normal()==
+-                        fs::absolute(destination.parent_path()/b).lexically_normal(),"external locator retains its exact target");
++                // The same file, however either store's directory is spelled.
++                require(fs::weakly_canonical(fs::absolute(source.parent_path()/a))==
++                        fs::weakly_canonical(fs::absolute(destination.parent_path()/b)),"external locator retains its exact target");
+                 old[name]=b;
+             }
+         };
+@@ -47,8 +48,31 @@ void compare(const Records& before,Records after,const fs::path& source,const fs
+     }
+ }
+ 
++// Readers resolve relative locators from a store's real directory, so a copy
++// written through a symlink must rebase them from there as well.
++void symlinkedDestination(const fs::path& tmp)
++{
++    const auto real=tmp/"symlinked/a/b", link=tmp/"link";
++    fs::create_directories(real/"source/data/first.tracks");fs::create_directories(real/"copy");
++    fs::create_directory_symlink(real,link);
++    OpenOptions options;options.history=HistoryMode::Off;options.author="relocation-test";
++    std::string id;
++    {
++        auto store=ObjectStore::create(link/"source/original.vcobj",options);auto write=store.write();
++        ObjectRecord track;track.kind="track";track.track.emplace();
++        track.track->datasetRef="data/first.tracks";track.track->externalKey="one";
++        id=store.upsertObject(write,track);store.seal(write);write.commit();
++    }
++    copyObjectCollection(link/"source/original.vcobj",link/"copy/copy.vcobj",options);
++    auto copy=ObjectStore::open(link/"copy/copy.vcobj",OpenOptions{.readOnly=true});auto read=copy.read();
++    const auto resolved=copy.resolveStoragePath(read,id);
++    require(resolved&&fs::exists(*resolved)&&fs::equivalent(*resolved,real/"source/data/first.tracks"),
++        "a copy written through a symlink resolves its source's external files");
++}
++
+ int main() try {
+     TemporaryDirectory tmp;
++    symlinkedDestination(tmp.path);
+     for(const auto policy:{HistoryMode::On,HistoryMode::Off}) {
+         OpenOptions options;options.history=policy;options.author="relocation-test";
+         const auto root=tmp.path/std::to_string(int(policy));

@@ -1,0 +1,62 @@
+vc_object_store: resolve a packed container's directory through symlinks, so its collection finds its dependencies
+
+PackedStoreBuilder kept the destination as given (absolute, lexically
+normal), and member locators of collections created inside it were made
+relative to that directory. Readers open a finished container through its
+canonical path (packedDatabasePath), so when the destination's directory was
+reached through a symlink, every relative dependency locator resolved from
+the real directory and pointed nowhere: "cannot locate pinned dependency".
+On macOS this hits every packed import under the default temporary
+directory (/var -> /private/var).
+
+diff --git a/vc_object_store/src/PackedStore.cpp b/vc_object_store/src/PackedStore.cpp
+index 600a23f05..f3b6a49d2 100644
+--- a/vc_object_store/src/PackedStore.cpp
++++ b/vc_object_store/src/PackedStore.cpp
+@@ -903,7 +903,9 @@ PackedStoreBuilder::PackedStoreBuilder(const std::filesystem::path& destination,
+     packedStoreVfs();
+     auto state = std::make_shared<BuildState>();
+     state->options = options;
+-    state->destination = std::filesystem::absolute(destination).lexically_normal();
++    // Canonical like the container paths readers get (packedDatabasePath), so a
++    // relative dependency locator written now resolves from the same directory.
++    state->destination = std::filesystem::weakly_canonical(std::filesystem::absolute(destination));
+     if (std::filesystem::exists(state->destination)) throw std::runtime_error("packed destination already exists");
+     impl_->token = util::newUuid();
+     state->staging = state->destination.string() + ".building-" + impl_->token;
+diff --git a/vc_object_store/tests/cpp/test_packed_store.cpp b/vc_object_store/tests/cpp/test_packed_store.cpp
+index 9e5f0a234..a3971fc0c 100644
+--- a/vc_object_store/tests/cpp/test_packed_store.cpp
++++ b/vc_object_store/tests/cpp/test_packed_store.cpp
+@@ -324,6 +324,31 @@ int main()
+             base.seal(write); write.commit();
+             auto read = base.read(); originalGeometry = base.readGeometryArray(read, revision, "line_points");
+         }
++        // A packed collection built in a directory reached through a symlink
++        // names its dependency from the directory the container really lies
++        // in, which is where readers resolve it from.
++        {
++            const auto real = temp.path / "real" / "a" / "b", link = temp.path / "link";
++            std::filesystem::create_directories(real);
++            std::filesystem::create_directory_symlink(real, link);
++            const auto linkedBase = link / "base.vcobj", linkedContainer = link / "overlay.vcobj";
++            {
++                auto base = ObjectStore::create(linkedBase, collectionOptions); auto write = base.write();
++                ObjectRecord record; record.kind = "fiber"; record.fiber.emplace();
++                base.upsertObject(write, record); base.seal(write); write.commit();
++            }
++            const auto id = util::newUuid();
++            {
++                PackedStoreBuilder builder(linkedContainer, options);
++                { auto overlay = ObjectCollection::create(builder.addDatabase(id), {linkedBase}, collectionOptions); }
++                builder.finalize(id);
++            }
++            auto readOptions = collectionOptions; readOptions.readOnly = true;
++            auto overlay = ObjectCollection::open(linkedContainer, readOptions);
++            auto read = overlay.read(); std::size_t fibers = 0;
++            overlay.scanObjects(read, [&](const CollectionObject&) { ++fibers; return true; }, std::string("fiber"));
++            require(fibers == 1, "packed collection through a symlink reads its dependency");
++        }
+         std::int64_t commitSequence = 0;
+         std::string generation;
+         {

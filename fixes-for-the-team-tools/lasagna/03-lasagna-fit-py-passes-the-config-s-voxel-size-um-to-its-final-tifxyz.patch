@@ -1,0 +1,96 @@
+lasagna: fit.py passes the config's voxel_size_um to its final tifxyz export
+
+fit.py removed voxel_size_um from the config before parsing the stages and
+read it back from the same dict for the export, so a fit run with
+"voxel_size_um" (docs/cli.md) and --out-dir never passed --voxel-size-um to
+fit2tifxyz and its meta.json had no area_cm2. The value is now kept when the
+non-stage keys are removed.
+
+diff --git a/lasagna/fit.py b/lasagna/fit.py
+index 1da860164..d6c88a3df 100644
+--- a/lasagna/fit.py
++++ b/lasagna/fit.py
+@@ -948,6 +948,14 @@ def _apply_cylinder_prepare_model_step(mdl: "model.Model3D", model_step: float |
+ 		mdl.cyl_shell_current_height_step = step
+ 
+ 
++def _pop_non_stage_keys(cfg: dict) -> float | None:
++	"""Remove the keys the stage parser does not take; return voxel_size_um for the final export."""
++	voxel_size_um = cfg.pop("voxel_size_um", None)
++	for key in ("args", "external_surfaces", "tifxyz", "atlas"):
++		cfg.pop(key, None)
++	return None if voxel_size_um is None else float(voxel_size_um)
++
++
+ def _require_init_shell_dir(
+ 	prep_params: dict, *, override: str | None = None
+ ) -> str:
+@@ -2227,11 +2235,7 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
+ 
+ 	# Strip non-stage keys before parsing stages
+ 	_t = _stage_start("load_optimizer_stages")
+-	cfg.pop("args", None)
+-	cfg.pop("voxel_size_um", None)
+-	cfg.pop("external_surfaces", None)
+-	cfg.pop("tifxyz", None)
+-	cfg.pop("atlas", None)
++	export_voxel_size_um = _pop_non_stage_keys(cfg)
+ 	stages = optimizer.load_stages_cfg(
+ 		cfg,
+ 		init_mode=model_cfg.init_mode if model_init == "seed" else None,
+@@ -2565,9 +2569,8 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
+ 		tifxyz_argv = ["--input", str(model_out), "--output", export_dir]
+ 		if getattr(mdl, "cyl_shell_completed", None):
+ 			tifxyz_argv.append("--single-segment")
+-		voxel_size_um = cfg.get("voxel_size_um")
+-		if voxel_size_um is not None:
+-			tifxyz_argv += ["--voxel-size-um", str(float(voxel_size_um))]
++		if export_voxel_size_um is not None:
++			tifxyz_argv += ["--voxel-size-um", str(export_voxel_size_um)]
+ 		fit2tifxyz.main(tifxyz_argv)
+ 		_stage_done("export_tifxyz", _t)
+ 
+diff --git a/lasagna/tests/test_fit_export_voxel_size.py b/lasagna/tests/test_fit_export_voxel_size.py
+new file mode 100644
+index 000000000..b74c5bc0c
+--- /dev/null
++++ b/lasagna/tests/test_fit_export_voxel_size.py
+@@ -0,0 +1,38 @@
++"""A config's voxel_size_um survives stage parsing and reaches the final tifxyz export."""
++from __future__ import annotations
++
++import os
++import sys
++
++ROOT = os.path.dirname(os.path.dirname(__file__))
++if ROOT not in sys.path:
++	sys.path.insert(0, ROOT)
++
++import fit
++import optimizer
++
++
++def _cfg() -> dict:
++	return {
++		"args": {"device": "cpu"},
++		"voxel_size_um": 7.91,
++		"external_surfaces": [],
++		"tifxyz": {},
++		"atlas": {},
++		"base": {"normal": 1.0},
++		"stages": [{"name": "s1", "steps": 1, "lr": 0.1, "params": ["mesh_ms"]}],
++	}
++
++
++def test_non_stage_keys_are_removed_and_voxel_size_is_kept_for_export() -> None:
++	cfg = _cfg()
++	voxel_size_um = fit._pop_non_stage_keys(cfg)
++	assert voxel_size_um == 7.91
++	assert sorted(cfg) == ["base", "stages"]
++	assert len(optimizer.load_stages_cfg(cfg, init_mode=None)) == 1
++
++
++def test_missing_voxel_size_gives_none() -> None:
++	cfg = _cfg()
++	del cfg["voxel_size_um"]
++	assert fit._pop_non_stage_keys(cfg) is None

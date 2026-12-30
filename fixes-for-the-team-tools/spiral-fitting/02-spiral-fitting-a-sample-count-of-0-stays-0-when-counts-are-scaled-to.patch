@@ -1,0 +1,95 @@
+spiral-fitting: a sample count of 0 stays 0 when counts are scaled to the z-range
+
+descriptions.json documents 0 as disabling several z-scaled counts
+(sample_count_tracks_per_step, sample_count_fiber_direction_points, the
+winding-model pairs, ...), and the samplers treat <= 0 as off. The
+command-line fitter scaled every count with a floor of 1, and split them
+across ranks with the same floor, so a 0 became 1 sample per step and the
+track and fiber-direction losses stayed on. The service already passes
+explicit counts through unscaled. Positive counts keep their floor of 1.
+
+diff --git a/spiral-fitting/ddp_helpers.py b/spiral-fitting/ddp_helpers.py
+index ac8bfe1ba..cb645ebd7 100644
+--- a/spiral-fitting/ddp_helpers.py
++++ b/spiral-fitting/ddp_helpers.py
+@@ -217,7 +217,8 @@ def split_counts_across_ranks(config, count_keys,
+     if world_size == 1 or not config[split_key]:
+         return 1
+     for key in count_keys:
+-        config[key] = max(1, -(-config[key] // world_size))  # ceil-divide, floor of 1
++        if config[key] > 0:  # 0 disables a count; keep it disabled
++            config[key] = max(1, -(-config[key] // world_size))  # ceil-divide, floor of 1
+     return world_size
+ 
+ 
+diff --git a/spiral-fitting/spiral_helpers.py b/spiral-fitting/spiral_helpers.py
+index 6019b9544..9b97e1a32 100644
+--- a/spiral-fitting/spiral_helpers.py
++++ b/spiral-fitting/spiral_helpers.py
+@@ -84,11 +84,12 @@ def scale_counts_for_z_range(
+     reference_z_range_num_slices,
+     z_range_scaled_count_keys,
+ ):
+-    """Scale per-step sample counts with the z-range (never below 1)."""
++    """Scale per-step sample counts with the z-range (never below 1; a count of 0 stays 0, disabled)."""
+     num_slices = z_end - z_begin
+     scale = num_slices / reference_z_range_num_slices
+     for key in z_range_scaled_count_keys:
+-        config[key] = max(1, round(config[key] * scale))
++        if config[key] > 0:
++            config[key] = max(1, round(config[key] * scale))
+     return scale, num_slices
+ 
+ 
+diff --git a/spiral-fitting/tests/test_sample_count_scaling.py b/spiral-fitting/tests/test_sample_count_scaling.py
+new file mode 100644
+index 000000000..7708cc523
+--- /dev/null
++++ b/spiral-fitting/tests/test_sample_count_scaling.py
+@@ -0,0 +1,46 @@
++"""Per-step sample counts scale with the z-range, but a count of 0 stays 0.
++
++descriptions.json documents 0 as "disables" for several scaled counts
++(sample_count_tracks_per_step, sample_count_fiber_direction_points, ...), and
++the samplers treat <= 0 as off.
++"""
++from ddp_helpers import split_counts_across_ranks
++from spiral_helpers import REFERENCE_Z_RANGE_NUM_SLICES, scale_and_split_counts, scale_counts_for_z_range
++
++KEYS = ('sample_count_tracks_per_step', 'sample_count_fiber_direction_points', 'sample_count_patches_per_step')
++
++
++def test_zero_counts_stay_disabled_when_scaled_for_a_short_z_range():
++    config = {'sample_count_tracks_per_step': 0,
++              'sample_count_fiber_direction_points': 0,
++              'sample_count_patches_per_step': 360}
++    scale_counts_for_z_range(config, 0, 95, REFERENCE_Z_RANGE_NUM_SLICES, KEYS)
++    assert config['sample_count_tracks_per_step'] == 0
++    assert config['sample_count_fiber_direction_points'] == 0
++    # Positive counts still keep a floor of one sample.
++    assert config['sample_count_patches_per_step'] == 4
++    config['sample_count_patches_per_step'] = 1
++    scale_counts_for_z_range(config, 0, 10, REFERENCE_Z_RANGE_NUM_SLICES, KEYS)
++    assert config['sample_count_patches_per_step'] == 1
++
++
++def test_zero_counts_stay_disabled_when_split_across_ranks():
++    config = {'sample_count_tracks_per_step': 0,
++              'sample_count_fiber_direction_points': 0,
++              'sample_count_patches_per_step': 5,
++              'optimizer_distributed_split_batch': True}
++    assert split_counts_across_ranks(config, KEYS, world_size=4) == 4
++    assert config['sample_count_tracks_per_step'] == 0
++    assert config['sample_count_fiber_direction_points'] == 0
++    assert config['sample_count_patches_per_step'] == 2
++
++
++def test_scale_and_split_keeps_zero():
++    config = {'sample_count_tracks_per_step': 0,
++              'sample_count_fiber_direction_points': 60000,
++              'sample_count_patches_per_step': 360,
++              'optimizer_distributed_split_batch': True}
++    scale_and_split_counts(config, 0, 950, KEYS, world_size=2)
++    assert config['sample_count_tracks_per_step'] == 0
++    assert config['sample_count_fiber_direction_points'] == 3000
++    assert config['sample_count_patches_per_step'] == 18

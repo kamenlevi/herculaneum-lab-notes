@@ -1,0 +1,186 @@
+ink inference: read flat patches straight into Z/Y/X
+
+FlatBlockDataset turned every source block (stored Z/Y/X) into H/W/Z,
+made a strided contiguous copy, copied that into a zeroed H/W/Z patch,
+then moved the axes back and made one more strided copy while
+normalizing. FlatPatchReader.read_zyx now copies the block once into the
+contiguous Z/Y/X patch the model consumes, zero-fills only when the
+patch needs padding, and normalization starts from a contiguous array.
+Outputs are bit-identical; read() keeps its H/W/Z contract.
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer.py b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+index 30d7b8f6a..2c9762ccd 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+@@ -574,7 +574,7 @@ class FlatPatchReader:
+             block = self._read_raw_cached(array, y0, y1, x0, x1)
+             if self._read_mode == "descending":
+                 block = block[::-1]
+-            return np.transpose(block, (1, 2, 0))
++            return block
+         if self.depth_axis_first:
+             if self._read_mode == "ascending":
+                 block = array[self._z_start : self._z_stop, y0:y1, x0:x1]
+@@ -582,46 +582,54 @@ class FlatPatchReader:
+                 block = array[self._z_start : self._z_stop, y0:y1, x0:x1][::-1]
+             else:
+                 block = array[self.layer_indices, y0:y1, x0:x1]
+-            return np.transpose(np.asarray(block), (1, 2, 0))
++            return np.asarray(block)
+         if self._read_mode == "ascending":
+             block = array[y0:y1, x0:x1, self._z_start : self._z_stop]
+         elif self._read_mode == "descending":
+             block = array[y0:y1, x0:x1, self._z_start : self._z_stop][..., ::-1]
+         else:
+             block = array[y0:y1, x0:x1, self.layer_indices]
+-        return np.asarray(block)
++        return np.transpose(np.asarray(block), (2, 0, 1))
+ 
+-    def read(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
+-        """Read one padded H/W/Z patch with centered short-depth placement."""
++    def read_zyx(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
++        """Read one padded Z/Y/X patch with centered short-depth placement.
+ 
++        The source block (a Z/Y/X array or view) is copied once, straight into
++        the contiguous Z/Y/X output the model consumes.
++        """
++
++        if self.preprocessing not in {"tifxyz_robust", "divide_255"}:
++            raise ValueError(f"Unsupported flat preprocessing {self.preprocessing!r}")
+         y1, x1 = y0 + out_h, x0 + out_w
+         source_y0, source_x0 = max(0, y0), max(0, x0)
+         source_y1, source_x1 = min(self.height, y1), min(self.width, x1)
+         dtype = np.float32 if self.preprocessing == "tifxyz_robust" else np.uint8
+-        output = np.zeros((out_h, out_w, self.output_depth), dtype=dtype)
++        shape = (self.output_depth, out_h, out_w)
+         if source_y1 <= source_y0 or source_x1 <= source_x0:
+-            return output
++            return np.zeros(shape, dtype=dtype)
+         block = self._read_raw(source_y0, source_y1, source_x0, source_x1)
+-        if self.preprocessing == "tifxyz_robust":
+-            block = np.asarray(block, dtype=np.float32)
+-        elif self.preprocessing == "divide_255":
+-            block = np.asarray(block)
+-            if block.dtype != np.uint8:
+-                raise TypeError(
+-                    "Flat divide preprocessing requires uint8 input, got "
+-                    f"{block.dtype}"
+-                )
+-            block = np.ascontiguousarray(block)
+-        else:
+-            raise ValueError(f"Unsupported flat preprocessing {self.preprocessing!r}")
++        if self.preprocessing == "divide_255" and block.dtype != np.uint8:
++            raise TypeError(
++                "Flat divide preprocessing requires uint8 input, got "
++                f"{block.dtype}"
++            )
++        # Only padding needs zeros; a block that fills the patch overwrites all of it.
++        output = (np.empty if block.shape == shape else np.zeros)(shape, dtype=dtype)
+         depth_start = self.output_depth_start
+         output[
++            depth_start : depth_start + self.layer_indices.size,
+             source_y0 - y0 : source_y1 - y0,
+             source_x0 - x0 : source_x1 - x0,
+-            depth_start : depth_start + self.layer_indices.size,
+         ] = block
+         return output
+ 
++    def read(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
++        """Read one padded H/W/Z patch with centered short-depth placement."""
++
++        return np.ascontiguousarray(
++            np.moveaxis(self.read_zyx(y0, x0, out_h, out_w), 0, -1)
++        )
++
+ 
+ class FlatBlockDataset(Dataset):
+     """Turn scheduled flat blocks into C/Z/Y/X model tensors and metadata."""
+@@ -644,7 +652,7 @@ class FlatBlockDataset(Dataset):
+ 
+     def __getitem__(self, index: int):
+         block = self.blocks[index]
+-        patch_HWZ = self.reader.read(
++        patch_ZYX = self.reader.read_zyx(
+             block.y0,
+             block.x0,
+             self.patch_size,
+@@ -652,8 +660,7 @@ class FlatBlockDataset(Dataset):
+         )
+         # Measure occupancy before normalization because robust normalization
+         # maps an all-zero patch to nonzero values.
+-        nonempty = int(patch_HWZ.any())
+-        patch_ZYX = np.moveaxis(patch_HWZ, -1, 0)
++        nonempty = int(patch_ZYX.any())
+         patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+         image_CZYX = torch.from_numpy(patch_ZYX).unsqueeze(0)
+         metadata = torch.tensor(
+diff --git a/vesuvius/tests/ink_detection/test_flat_inference.py b/vesuvius/tests/ink_detection/test_flat_inference.py
+index 2ba784480..2f53a8eef 100644
+--- a/vesuvius/tests/ink_detection/test_flat_inference.py
++++ b/vesuvius/tests/ink_detection/test_flat_inference.py
+@@ -16,7 +16,9 @@ from vc_reader.reader import ZarrWriter, create_group, open_group
+ 
+ from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
+ from vesuvius.ink_detection.inference.infer import (
++    Block,
+     ChunkAccumulator,
++    FlatBlockDataset,
+     FlatPatchReader,
+     choose_pyramid_array,
+     compute_chunk_contribution_counts,
+@@ -191,6 +193,55 @@ def test_flat_axes_layers_reverse_and_short_depth_padding(tmp_path):
+     ).tolist() == [5, 4, 3, 2, 1, 0]
+ 
+ 
++@pytest.mark.parametrize("depth_axis_first", [True, False])
++@pytest.mark.parametrize("direction", ["forward", "reverse", "fancy"])
++@pytest.mark.parametrize("chunk_cache_size", [0, 4])
++@pytest.mark.parametrize("preprocessing", ["divide_255", "tifxyz_robust"])
++def test_flat_block_dataset_zyx_patches_match_reference(
++    tmp_path, depth_axis_first, direction, chunk_cache_size, preprocessing
++):
++    rng = np.random.default_rng(7)
++    values_ZYX = rng.integers(0, 256, size=(6, 13, 11), dtype=np.uint8)
++    stored = values_ZYX if depth_axis_first else np.moveaxis(values_ZYX, 0, -1)
++    path = tmp_path / "flat.zarr"
++    ZarrWriter.create(path, shape=stored.shape, chunks=(6, 4, 4) if depth_axis_first else (4, 4, 6),
++                      dtype="u1")[:] = stored
++    if direction == "fancy":
++        layers = np.array([0, 2, 3, 5])
++    else:
++        layers = select_layer_indices(6, layer_start=None, layer_end=None, output_depth=4,
++                                      direction=direction)
++    output_depth = 6
++    reader = FlatPatchReader(input_path=path, resolution="0", depth_axis_first=depth_axis_first,
++                             height=13, width=11, layer_indices=layers, output_depth=output_depth,
++                             preprocessing=preprocessing, chunk_cache_size=chunk_cache_size)
++    patch = 8
++    blocks = [Block(y, x, 0, 0) for y in (-4, 0, 4, 8, 20) for x in (-4, 0, 4, 8)]
++    dataset = FlatBlockDataset(reader=reader, blocks=blocks, patch_size=patch,
++                               preprocessing=preprocessing)
++    pad = 32
++    padded = np.zeros((output_depth, 13 + 2 * pad, 11 + 2 * pad), dtype=np.uint8)
++    start = (output_depth - layers.size) // 2
++    padded[start : start + layers.size, pad : pad + 13, pad : pad + 11] = values_ZYX[layers]
++    for index, block in enumerate(blocks):
++        y, x = block.y0 + pad, block.x0 + pad
++        expected_ZYX = padded[:, y : y + patch, x : x + patch]
++        raw = reader.read_zyx(block.y0, block.x0, patch, patch)
++        assert raw.flags.c_contiguous
++        np.testing.assert_array_equal(raw, expected_ZYX)
++        np.testing.assert_array_equal(reader.read(block.y0, block.x0, patch, patch),
++                                      np.moveaxis(expected_ZYX, 0, -1))
++        image, metadata = dataset[index]
++        assert image.is_contiguous() and tuple(image.shape) == (1, output_depth, patch, patch)
++        expected = normalize_flat_patch(
++            np.moveaxis(np.moveaxis(expected_ZYX, 0, -1).astype(
++                np.float32 if preprocessing == "tifxyz_robust" else np.uint8), -1, 0),
++            preprocessing,
++        )
++        np.testing.assert_array_equal(image[0].numpy(), expected)
++        assert int(metadata[4]) == int(expected_ZYX.any())
++
++
+ def test_discarded_layer_window_warns_and_falls_back(caplog):
+     default = select_layer_indices(
+         31,

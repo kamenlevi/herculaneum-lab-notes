@@ -1,0 +1,30 @@
+vc_tifxyz2obj: say in --keep's help that any value below 100 keeps at most ~25%
+
+The help gave the stride as round(1/sqrt(p/100)), but decimationStride
+takes max(2, ...) for any p below 100 (by design, pinned by its test):
+--keep=90 keeps every second row and column, 25% of the points, not
+the ~90% the help leads one to expect.
+
+diff --git a/volume-cartographer/apps/src/vc_tifxyz2obj.cpp b/volume-cartographer/apps/src/vc_tifxyz2obj.cpp
+index af3de97fd..6079b0351 100644
+--- a/volume-cartographer/apps/src/vc_tifxyz2obj.cpp
++++ b/volume-cartographer/apps/src/vc_tifxyz2obj.cpp
+@@ -208,7 +208,7 @@ static bool surf_write_obj(QuadSurface *surf, const std::filesystem::path &out_f
+     
+     cv::Mat1i components;
+     // Apply decimation if requested: one pass, stride derived from the
+-    // requested keep fraction (decimationStride: round(1/sqrt(p))). Skip
++    // requested keep fraction (decimationStride: max(2, round(1/sqrt(p)))). Skip
+     // when keep_percent >= 100 (no decimation).
+     int stride = 1;
+     if (keep_percent > 0.0f && keep_percent < 100.0f) {
+@@ -339,7 +339,8 @@ int main(int argc, char *argv[])
+                   << "  --volume-uuid <id> : store mode: export in that volume's voxels, through the store's view of the surface\n"
+                   << "  --normalize-uv : Normalize UVs to [0,1] range\n"
+                   << "  --align-grid   : Align grid Z only (flatten Z per row)\n"
+-                  << "  --keep=<p>     : Percent of source points to keep (1..100). 100 = no decimation. One pass; stride = round(1/sqrt(p/100)).\n"
++                  << "  --keep=<p>     : Percent of source points to keep (1..100). 100 = no decimation. One pass; every stride-th row and\n"
++                  << "                   column, stride = max(2, round(1/sqrt(p/100))): any p below 100 keeps at most ~25%.\n"
+                   << "  --clean [K]    : Remove outlier points far from surface using robust distance threshold; K is sigma multiplier (default 5.0)\n"
+                   << "  --inpaint      : Fill isolated invalid cells via Ceres-smoothness solve before emitting OBJ. Off by default.\n"
+                   << "  --no-inpaint   : Legacy alias (inpaint is off by default now).\n";

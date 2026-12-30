@@ -1,0 +1,161 @@
+vc_obj2tifxyz: read quads, v//vn corners and relative indices of OBJ faces
+
+readUvObj kept the first three corners of a face and split each corner
+on '/' into whitespace, so:
+- a quad or polygon lost every triangle past its first: a plane of
+  400 quads was read as 400 triangles, and came back from
+  vc_obj2tifxyz with 36.6% of its grid valid (100% with this change
+  and the preceding edge fix);
+- a "v//vn" corner read the normal index as its texture coordinate;
+- a negative (relative) index became an invalid one, and its face was
+  dropped.
+Faces are now read as the OBJ format writes them: corners "v", "v/vt",
+"v/vt/vn" or "v//vn", negative indices counted back from the last v or
+vt read, and a polygon split into a fan of triangles around its first
+corner. Triangle files with positive indices read as before.
+
+diff --git a/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp b/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
+index 5e6bf87b4..fb4dc207d 100644
+--- a/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
++++ b/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
+@@ -63,8 +63,10 @@ struct UvMesh {
+ };
+ 
+ // Reads the v, vt and f statements of an OBJ file into `mesh` and prints their
+-// counts. A face keeps its first three corners, each "v/vt/..." with vt -1 for
+-// a corner without one; a face with fewer corners is skipped. Returns false
++// counts. A face's corners are "v", "v/vt", "v/vt/vn" or "v//vn" (vt -1 for a
++// corner without one; negative indices count back from the last v or vt read);
++// a polygon becomes a fan of triangles around its first corner, and a face
++// with fewer than three corners is skipped. Returns false
+ // when the file cannot be opened (printing why) or has no vertices, faces or UVs.
+ bool readUvObj(const std::string& path, UvMesh& mesh);
+ 
+diff --git a/volume-cartographer/core/src/SurfaceMeshing.cpp b/volume-cartographer/core/src/SurfaceMeshing.cpp
+index c6d39e334..b8684951e 100644
+--- a/volume-cartographer/core/src/SurfaceMeshing.cpp
++++ b/volume-cartographer/core/src/SurfaceMeshing.cpp
+@@ -138,28 +138,36 @@ bool readUvObj(const std::string& path, UvMesh& mesh)
+             mesh.uvs.push_back(uv);
+         }
+         else if (prefix == "f") {
+-            UvFace face;
+-            std::string vertex_str;
+-            int idx = 0;
+-
+-            while (iss >> vertex_str && idx < 3) {
+-                // Parse vertex/texture/normal indices
+-                std::replace(vertex_str.begin(), vertex_str.end(), '/', ' ');
+-                std::istringstream viss(vertex_str);
+-
+-                viss >> face.v[idx];
+-                face.v[idx]--; // Convert to 0-based
+-
+-                if (viss >> face.vt[idx]) {
+-                    face.vt[idx]--; // Convert to 0-based
+-                } else {
+-                    face.vt[idx] = -1;
++            // Corners "v", "v/vt", "v/vt/vn" or "v//vn"; a negative index
++            // counts back from the last v or vt read so far.
++            const auto resolve = [](int index, std::size_t count) {
++                return index > 0 ? index - 1 : index < 0 ? static_cast<int>(count) + index : -1;
++            };
++            std::vector<cv::Vec2i> corners;  // (v, vt), vt -1 when absent
++            std::string corner;
++            bool parsed = true;
++            while (parsed && iss >> corner) {
++                const std::size_t slash = corner.find('/');
++                const std::size_t slash2 = slash == std::string::npos ? slash : corner.find('/', slash + 1);
++                const std::string vText = corner.substr(0, slash);
++                const std::string vtText = slash == std::string::npos ? std::string()
++                                         : corner.substr(slash + 1, slash2 == std::string::npos ? slash2 : slash2 - slash - 1);
++                try {
++                    const int v = resolve(std::stoi(vText), mesh.vertices.size());
++                    const int vt = vtText.empty() ? -1 : resolve(std::stoi(vtText), mesh.uvs.size());
++                    corners.emplace_back(v, vt);
++                } catch (const std::exception&) {
++                    parsed = false;
+                 }
+-
+-                idx++;
+             }
+-
+-            if (idx == 3) {
++            // A polygon becomes a fan of triangles around its first corner.
++            for (std::size_t k = 1; parsed && k + 1 < corners.size(); ++k) {
++                UvFace face;
++                for (int i = 0; i < 3; ++i) {
++                    const cv::Vec2i& c = corners[i == 0 ? 0 : k + std::size_t(i) - 1];
++                    face.v[i] = c[0];
++                    face.vt[i] = c[1];
++                }
+                 mesh.faces.push_back(face);
+             }
+         }
+diff --git a/volume-cartographer/core/test/test_surface_meshing.cpp b/volume-cartographer/core/test/test_surface_meshing.cpp
+index bfe99d52e..d58e449e9 100644
+--- a/volume-cartographer/core/test/test_surface_meshing.cpp
++++ b/volume-cartographer/core/test/test_surface_meshing.cpp
+@@ -146,7 +146,7 @@ TEST_CASE("liftGridUVs leaves a vertex with no decimated quad within two cells i
+     CHECK(far > 10);
+ }
+ 
+-TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each face")
++TEST_CASE("readUvObj reads vertices, UVs and faces, a polygon as a fan of triangles")
+ {
+     const auto path = std::filesystem::temp_directory_path() / "vc_test_read_uv_obj.obj";
+     std::ofstream(path) << "# comment\n"
+@@ -162,13 +162,19 @@ TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each fac
+     CHECK(mesh.vertices[1] == cv::Vec3f(4.5f, 5.f, 6.f));
+     CHECK(mesh.uvs.size() == 2);
+     CHECK(mesh.uvs[0] == cv::Vec2f(0.5f, 0.25f));
+-    REQUIRE(mesh.faces.size() == 3);
++    REQUIRE(mesh.faces.size() == 4);
+     CHECK(mesh.faces[0].v[2] == 2);
+     CHECK(mesh.faces[0].vt[1] == 1);
+     CHECK(mesh.faces[1].v[0] == 3);
+     CHECK(mesh.faces[1].vt[0] == -1);
+     CHECK(mesh.faces[2].v[2] == 2);
+     CHECK(mesh.faces[2].vt[2] == 0);
++    // The quad's second triangle: corners 1, 3, 4.
++    CHECK(mesh.faces[3].v[0] == 0);
++    CHECK(mesh.faces[3].v[1] == 2);
++    CHECK(mesh.faces[3].v[2] == 3);
++    CHECK(mesh.faces[3].vt[1] == 0);
++    CHECK(mesh.faces[3].vt[2] == 1);
+ 
+     std::ofstream(path) << "v 1 2 3\nv 4 5 6\nv 7 8 9\nf 1 2 3\n";
+     UvMesh untextured;
+@@ -178,6 +184,32 @@ TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each fac
+     CHECK_FALSE(readUvObj(path.string(), missing));
+ }
+ 
++TEST_CASE("readUvObj reads v//vn corners and relative indices")
++{
++    const auto path = std::filesystem::temp_directory_path() / "vc_test_read_uv_obj_forms.obj";
++    std::ofstream(path) << "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\n"
++                           "vt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nvn 0 0 1\n"
++                           "f 1//1 2//1 3//1\n"         // normals, no UVs
++                           "f -3/-3 -2/-2 -1/-1\n"      // vertices 2 3 4, UVs 2 3 4
++                           "f -4/-4/-1 -3/-3/-1 -1/-1/-1 -2/-2/-1\n";  // a quad, relative
++    UvMesh mesh;
++    REQUIRE(readUvObj(path.string(), mesh));
++    std::filesystem::remove(path);
++    REQUIRE(mesh.faces.size() == 4);
++    for (int i = 0; i < 3; ++i) CHECK(mesh.faces[0].vt[i] == -1);
++    for (int i = 0; i < 3; ++i) {
++        CHECK(mesh.faces[1].v[i] == i + 1);
++        CHECK(mesh.faces[1].vt[i] == i + 1);
++    }
++    // The quad 1 2 4 3 covers the unit square: both of its triangles are kept.
++    const int quad[2][3] = {{0, 1, 3}, {0, 3, 2}};
++    for (int t = 0; t < 2; ++t)
++        for (int i = 0; i < 3; ++i) {
++            CHECK(mesh.faces[2 + t].v[i] == quad[t][i]);
++            CHECK(mesh.faces[2 + t].vt[i] == quad[t][i]);
++        }
++}
++
+ TEST_CASE("UvGridRasterizer keeps the points on a mesh's outer and hole edges")
+ {
+     // A grid with a hole, meshed and UV-mapped as vc_tifxyz2obj writes it

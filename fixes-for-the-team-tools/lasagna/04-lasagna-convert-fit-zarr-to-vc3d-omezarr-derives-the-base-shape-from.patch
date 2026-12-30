@@ -1,0 +1,49 @@
+lasagna: convert_fit_zarr_to_vc3d_omezarr derives the base shape from the scaled-down input
+
+Without --base-shape and without base_shape_zyx in preprocess_params (the
+integrate output in README step 3), the base level took the input's own shape,
+although the input is stored at 1/scaledown and written as level
+log2(scaledown). The first slab write then failed with a broadcast ValueError.
+The fallback now scales the input shape up to level 0.
+
+diff --git a/lasagna/convert_fit_zarr_to_vc3d_omezarr.py b/lasagna/convert_fit_zarr_to_vc3d_omezarr.py
+index 2c80cba64..824e84e73 100644
+--- a/lasagna/convert_fit_zarr_to_vc3d_omezarr.py
++++ b/lasagna/convert_fit_zarr_to_vc3d_omezarr.py
+@@ -130,7 +130,9 @@ def run(
+ 		if bs is not None and len(bs) == 3:
+ 			base_full_shape = tuple(int(v) for v in bs)
+ 		else:
+-			base_full_shape = (z_full, y_full, x_full)
++			# The input is stored at 1/scaledown and is written as level first_filled_level.
++			up = 2 ** first_filled_level
++			base_full_shape = (z_full * up, y_full * up, x_full * up)
+ 	crop_z = zs1 - zs0
+ 
+ 	TAG = "[convert_fit_zarr_to_vc3d_omezarr]"
+diff --git a/lasagna/tests/test_zarr_tools.py b/lasagna/tests/test_zarr_tools.py
+index aae122cd9..927dddc21 100644
+--- a/lasagna/tests/test_zarr_tools.py
++++ b/lasagna/tests/test_zarr_tools.py
+@@ -149,6 +149,21 @@ def test_convert_fit_builds_channel_pyramids(tmp_path):
+     assert open_group(tmp_path / "out_nx.ome.zarr").attrs["lasagna_pyramid_downsample"] == "normal_second_moment_mean_pool2x"
+ 
+ 
++def test_convert_fit_without_base_shape_scales_the_input_up_by_its_scaledown(tmp_path):
++    # README step 3: the integrated CZYX volume is stored at 1/scaledown and its
++    # preprocess_params carry no base_shape_zyx.
++    channels = ["cos", "grad_mag", "nx", "ny"]
++    data = np.stack([_volume(seed=seed) for seed in range(4)])
++    array = ZarrWriter.create(tmp_path / "fit.zarr", shape=data.shape, chunks=(1, 8, 8, 8), dtype=np.uint8)
++    array[:] = data
++    array.attrs["preprocess_params"] = {"scaledown": 2, "channels": channels}
++    convert.run(input_path=str(tmp_path / "fit.zarr"), output_prefix=str(tmp_path / "out"), levels=3, chunk=8, workers=2)
++    cos = tmp_path / "out_cos.ome.zarr"
++    assert tuple(open_zarr(cos / "0").shape) == (32, 32, 32)
++    np.testing.assert_array_equal(open_zarr(cos / "1")[...], data[0])
++    np.testing.assert_array_equal(open_zarr(cos / "2")[...], _mean_pool2x_u8(data[0]))
++
++
+ def test_holescan_lists_only_stored_chunks_of_the_channel(tmp_path):
+     array = ZarrWriter.create(tmp_path / "v.zarr", shape=(2, 8, 8, 8), chunks=(1, 4, 4, 4), dtype=np.uint8)
+     array[0, 0:4, 0:4, 4:8] = 1

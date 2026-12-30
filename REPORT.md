@@ -3,7 +3,8 @@
 *21 November to 28 December 2026*
 
 We looked for writing on PHerc 0211 beyond the lines that others have already published, and on PHerc 0358, 0813, 0826, 1447 and 1545.
-**We found no new letter, no reading and no lead.** This report says how we looked, what held when we repeated it, and which mistakes
+**Our own way of looking saw no new letter on any of them.** **Since 27 December there is much more to look at than what we read.** Forrest's public unrolling lays PHerc 0211 below the reserved third as one strip, with [ink maps by three public readers](https://dl.ash2txt.org/community-uploads/forrest/volcomp/PHerc0211/segments/max-unroll-20261227-vctomo/ink/reader-v3-v4-studio/). Its maker writes that two stretches hold marks that look like writing, and that this is not checked. Our "not shown" speaks only of our own sheets and our own way of reading. It says nothing against those maps. Others have since named possible first letters on PHerc 0826 ([Forrest's page](https://dl.ash2txt.org/community-uploads/forrest/)); by that page no papyrologist has seen them yet.
+This report says how we looked, what held when we repeated it, and which mistakes
 cost us the most time, so that they cost you less.
 
 Everything uses the public scans (mostly 9.4 µm a px) and public ink readers, above all the net that won the First Letters prize on
@@ -35,8 +36,11 @@ show properly. Every number below was counted at least twice, by separate progra
 
 The scores in the last row say how often an ink px gets a higher answer than a bare px; .5 is guessing.
 
+Where we call papyrus of PHerc 0211 bare, we took it for bare. We have not laid those places against that map.
+
 **This table is a choice.** On PHerc 0211 alone we put more than twenty questions between 22 and 28 December; five of them are in it. All of
-them ended with "not shown", "can't tell", or a sign that didn't last.
+them ended with "not shown", "can't tell", or a sign that didn't last. That speaks about our sheets and our way of reading them, not about the scroll. One more look, of 29 December, has its own page:
+[looking-for-rows](looking-for-rows).
 
 ## What we learned, with its number
 
@@ -90,6 +94,7 @@ This says nothing about ink. Fourteen scrolls were measured; one is left out bec
 
 - **Not that these scrolls are blank.** Our looks were small, and lesson 5 shows how much they miss. "Not shown" means that this net and these
   judges could not tell the places from bare papyrus.
+- Public ink maps of the thirteen prize scrolls exist since late December; we have not used them.
 - Most tests used one net. Nets taught on the same scrolls share its mistakes.
 - The judges were AI models, not papyrologists.
 - "Counted twice" means that the sums are right. It does not mean that somebody else ran the experiment again.
@@ -100,5 +105,7 @@ This says nothing about ink. Fourteen scrolls were measured; one is left out bec
 - [neural-engine](neural-engine): runs the First Letters winner's public net on a Mac's Neural Engine.
 - [label-shift](label-shift): moves public ink labels onto the ink.
 
-Three larger pieces are packed by themselves: **sheet-step** (steps from a known sheet to the next one), **painted-ink** with **ink-lookalikes**
-(made-up ink for lessons, and things that only look like ink), and **pherc0211-sheets** (surfaces of PHerc 0211).
+Larger pieces have pages of their own. In this repository: [how-much-ink-is-seen](how-much-ink-is-seen), [own-readers](own-readers),
+[looking-for-rows](looking-for-rows) and [ink-lookalikes](ink-lookalikes) (things that only look like ink). In others:
+[sheet-step](https://github.com/kamenlevi/sheet-step) (from a known sheet to the next one) and
+[synthetic-ink](https://github.com/kamenlevi/synthetic-ink) (made ink, and what it teaches).

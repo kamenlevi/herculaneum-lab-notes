@@ -1,0 +1,505 @@
+vc_render_tifxyz: --dry-run lists the chunks a render reads and what it would download
+
+The render's own tiles are sampled through an offline copy of the volume
+array with no cache layers, so every chunk read is recorded
+(Array::offline_misses) and reads as fill: nothing is fetched or written.
+The report gives the chunk count, how many the remote cache holds, the
+stored sizes from a bucket listing (one request per row of chunks) and the
+decoded size; --json also writes the list of chunks.
+
+The test serves a volume over loopback HTTP and checks, for layered,
+cropped and rotated, accumulated, composite and multi-part renders, that
+the chunks a cold render requests are exactly the listed ones.
+
+diff --git a/volume-cartographer/README.md b/volume-cartographer/README.md
+index c005ba16b..f1366642a 100644
+--- a/volume-cartographer/README.md
++++ b/volume-cartographer/README.md
+@@ -388,6 +388,21 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
+   available to the process if that is less) sizes the process's decoded-chunk
+   memory cache. The renderer fetches only the chunks its samples
+   read, in parallel.
++- `--dry-run` says how much a render would download before it downloads
++  anything. It runs the render's own sampling on fill data, so it lists
++  exactly the chunks a render with the same options reads, and prints how
++  many there are, how many the remote cache already holds, and their stored
++  and decoded sizes (the stored sizes come from listing the bucket, one
++  request per row of chunks). Nothing is fetched or written, and
++  `--tif-output`/`--zarr-output` may be left out. `--json report.json` also
++  writes the report with the list of chunks. Sampling costs about as much CPU
++  as the render's own sampling.
++
++  ```text
++  [dry-run] https://…/PHerc0814/volumes/20250804134230-9.362um-1.2m-113keV-masked.zarr/0, level 0: chunks 128x128x128, 2.00 MiB decoded each; found by sampling in 0.10 s
++    level   chunks   stored   stored MiB   cached  to download   download MiB   decoded MiB
++        0       23       23         46.0        0           23           46.0          46.0
++  ```
+ - The renderer reads the voxel size from the remote volume's metadata, as the
+   tracer does: without `--voxel-size` the log says
+   `Voxel size (from volume metadata): 45.532` and the TIFF carries the
+diff --git a/volume-cartographer/apps/src/vc_render_tifxyz.cpp b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+index cbbf6b7cc..de2778868 100644
+--- a/volume-cartographer/apps/src/vc_render_tifxyz.cpp
++++ b/volume-cartographer/apps/src/vc_render_tifxyz.cpp
+@@ -39,6 +39,7 @@
+ #include <exception>
+ #include <thread>
+ #include <optional>
++#include <functional>
+ #include <omp.h>
+ #ifndef _WIN32
+ #include <unistd.h>
+@@ -533,6 +534,145 @@ static void renderTiles(
+ }
+ 
+ 
++// ============================================================
++// --dry-run: the chunks a render reads
++// ============================================================
++
++// The chunks of `volume` that `sample` reads, sorted, each once. `sample` runs on an
++// offline copy of the array without cache layers or a source: every chunk it reads is
++// a miss that reads as fill and is recorded (vcr::Array::offline_misses). Nothing is
++// fetched, decoded or cached, and the chunks are the ones the same sampling reads from
++// the real volume.
++static std::vector<vcr::Index> renderedChunks(const vcr::Array& volume,
++                                              const std::function<void(vcr::Array&)>& sample)
++{
++    vcr::ArraySpec spec = volume.spec();
++    spec.layers.clear();
++    spec.write_layer = -1;
++    spec.disk_cache.reset();
++    spec.activity.reset();
++    spec.compute = {};
++    spec.offline = true;
++    spec.offline_fill = true;
++    vcr::Array probe(std::move(spec), nullptr);
++    sample(probe);
++    return probe.offline_misses();
++}
++
++static double mib(double bytes) { return bytes / double(1 << 20); }
++
++// --dry-run: how many of `chunks` the caches hold, their stored (compressed) sizes where
++// the source can list them, and what the render would download. Printed as a table and,
++// given a path, written as JSON with the list of chunks. Fetches no chunk.
++static bool reportDryRun(vcr::Array& volume, const std::string& location, int level,
++                         const std::vector<vcr::Index>& chunks, double seconds, const std::string& jsonPath)
++{
++    const auto& spec = volume.spec();
++    const bool remote = volume.remote();
++    const std::size_t n = chunks.size();
++
++    // Held by the remote cache, or known there to be absent from the source: no download.
++    // A local volume's chunks are all on disk.
++    std::vector<std::uint8_t> cached(n, remote ? 0 : 1);
++    if (remote)
++        volume.parallel_for(n, [&](std::size_t i) {
++            try { cached[i] = volume.cached_chunk(chunks[i]).first ? 1 : 0; }
++            catch (const std::exception&) { cached[i] = 0; }
++        });
++
++    // Stored sizes from listing the source, one listing per row of chunks (the keys
++    // that share all but the last index); -1: not stored, the chunk reads as fill and
++    // nothing is downloaded. Sharded and Zarr v3 sources are not listed.
++    std::optional<std::vector<std::int64_t>> stored;
++    if (remote && spec.source_root.empty() && spec.shard_chunks.empty() && n > 0) {
++        try {
++            const auto access = vcr::zarr::resolveAccess(spec.remote_url);
++            std::map<std::string, std::vector<std::size_t>> rows;
++            std::vector<std::string> keys(n);
++            for (std::size_t i = 0; i < n; ++i) {
++                keys[i] = vcr::chunkKey(chunks[i], spec.separator);
++                const auto cut = keys[i].rfind(spec.separator);
++                rows[cut == std::string::npos ? std::string() : keys[i].substr(0, cut + spec.separator.size())].push_back(i);
++            }
++            const std::vector<std::pair<std::string, std::vector<std::size_t>>> list(rows.begin(), rows.end());
++            std::vector<std::int64_t> sizes(n, -1);
++            std::mutex mutex;
++            std::exception_ptr error;
++            volume.parallel_for(list.size(), [&](std::size_t r) {
++                try {
++                    std::map<std::string, std::uint64_t> listed;
++                    for (const auto& object : vcr::zarr::listObjects(access, spec.remote_url, list[r].first))
++                        listed[object.key] = object.size;
++                    for (const auto i : list[r].second)
++                        if (const auto it = listed.find(keys[i]); it != listed.end())
++                            sizes[i] = std::int64_t(it->second);
++                } catch (...) {
++                    std::lock_guard lock(mutex);
++                    if (!error) error = std::current_exception();
++                }
++            });
++            if (error) std::rethrow_exception(error);
++            stored = std::move(sizes);
++        } catch (const std::exception& e) {
++            logPrintf(stderr, "[dry-run] stored chunk sizes unknown (the source cannot be listed): %s\n", e.what());
++        }
++    }
++
++    std::size_t nCached = 0, nStored = 0, nFetch = 0;
++    std::uint64_t storedBytes = 0, fetchBytes = 0;
++    for (std::size_t i = 0; i < n; ++i) {
++        nCached += cached[i];
++        const bool present = !stored || (*stored)[i] >= 0;
++        if (stored && present) { ++nStored; storedBytes += std::uint64_t((*stored)[i]); }
++        if (!cached[i] && present) {
++            ++nFetch;
++            if (stored) fetchBytes += std::uint64_t((*stored)[i]);
++        }
++    }
++    const double decoded = double(n) * double(volume.chunk_bytes());
++
++    std::ostringstream shape;
++    for (std::size_t a = 0; a < spec.chunks.size(); ++a) shape << (a ? "x" : "") << spec.chunks[a];
++    logPrintf(stdout, "[dry-run] %s, level %d: chunks %s, %.2f MiB decoded each; found by sampling in %.2f s\n",
++              location.c_str(), level, shape.str().c_str(), mib(double(volume.chunk_bytes())), seconds);
++    const auto known = [&](double v) {
++        char buf[32];
++        if (stored) std::snprintf(buf, sizeof(buf), "%.1f", v);
++        else std::snprintf(buf, sizeof(buf), "?");
++        return std::string(buf);
++    };
++    logPrintf(stdout, "  %5s %8s %8s %12s %8s %12s %14s %13s\n",
++              "level", "chunks", "stored", "stored MiB", "cached", "to download", "download MiB", "decoded MiB");
++    logPrintf(stdout, "  %5d %8zu %8s %12s %8zu %12zu %14s %13.1f\n", level, n,
++              stored ? std::to_string(nStored).c_str() : "?", known(mib(double(storedBytes))).c_str(),
++              nCached, nFetch, known(mib(double(fetchBytes))).c_str(), mib(decoded));
++    if (!remote)
++        logPrintf(stdout, "  (a local volume: nothing is downloaded)\n");
++
++    if (!jsonPath.empty()) {
++        const auto orNull = [&](auto v) { return stored ? Json(v) : Json(nullptr); };
++        Json levelJson = {{"level", level}, {"chunk_shape", spec.chunks}, {"chunk_bytes", volume.chunk_bytes()},
++                          {"chunks", n}, {"decoded_bytes", std::uint64_t(decoded)}, {"cached", nCached},
++                          {"stored", orNull(nStored)}, {"absent", orNull(n - nStored)},
++                          {"stored_bytes", orNull(storedBytes)}, {"to_download", nFetch},
++                          {"to_download_bytes", orNull(fetchBytes)}};
++        Json list = Json::array();
++        for (std::size_t i = 0; i < n; ++i)
++            list.push_back({{"index", chunks[i]}, {"cached", bool(cached[i])},
++                            {"stored_bytes", stored && (*stored)[i] >= 0 ? Json((*stored)[i]) : Json(nullptr)}});
++        levelJson["chunk_list"] = std::move(list);
++        const Json report = {{"volume", location}, {"remote", remote}, {"sampling_seconds", seconds},
++                             {"levels", Json::array({std::move(levelJson)})}};
++        std::ofstream out(jsonPath);
++        out << report.dump(1) << '\n';
++        if (!out) {
++            logPrintf(stderr, "Error: cannot write %s\n", jsonPath.c_str());
++            return false;
++        }
++    }
++    return true;
++}
++
+ // ============================================================
+ // Voxel size resolution
+ // ============================================================
+@@ -948,6 +1088,11 @@ int main(int argc, char *argv[])
+         ("merge-tiff-parts", po::bool_switch()->default_value(false), "Merge partial TIFFs from multi-VM render")
+         ("pyramid", po::value<bool>()->default_value(true), "Build pyramid levels L1-L5 (default: true)")
+         ("resume", po::bool_switch()->default_value(false), "Skip chunks that already exist on disk")
++        ("dry-run", po::bool_switch()->default_value(false),
++            "Report the volume chunks this render reads, how many are already in the remote cache and how many bytes are "
++            "left to download, then exit: the render's own sampling runs on fill data, nothing is fetched or written "
++            "(--zarr-output and --tif-output are optional)")
++        ("json", po::value<std::string>(), "With --dry-run: also write the report, with the list of chunks, to this JSON file")
+         ("pre", po::bool_switch()->default_value(false), "Create zarr + all level datasets")
+         ("voxel-size", po::value<double>(), "Physical size of one level-0 voxel of the source volume, whatever --group-idx is; the renderer scales it to the level and --scale it renders at when it writes the OME-Zarr scale metadata (reads from volume metadata if omitted)")
+         ("voxel-unit", po::value<std::string>()->default_value("nanometer"), "Unit of the number given to --voxel-size (nanometer, micrometer, millimeter, meter). Sizes read from volume metadata are always declared in micrometer.")
+@@ -1004,10 +1149,22 @@ int main(int argc, char *argv[])
+     const bool pre_flag = parsed["pre"].as<bool>();
+     const bool wantPyramid = parsed["pyramid"].as<bool>();
+     const bool resumeFlag = parsed["resume"].as<bool>();
++    const bool dryRun = parsed["dry-run"].as<bool>();
++    const std::string dryRunJson = parsed.count("json") ? parsed["json"].as<std::string>() : "";
++    if (!dryRunJson.empty() && !dryRun) { logPrintf(stderr, "Error: --json needs --dry-run\n"); return EXIT_FAILURE; }
++    if (dryRun) {
++        // The chunk list comes from sampling every tile this run renders on the CPU.
++        const char* other = pre_flag ? "--pre" : resumeFlag ? "--resume"
++                          : parsed["merge-tiff-parts"].as<bool>() ? "--merge-tiff-parts" : parsed["cuda"].as<bool>() ? "--cuda" : nullptr;
++        if (other) {
++            logPrintf(stderr, "Error: --dry-run cannot be combined with %s\n", other);
++            return EXIT_FAILURE;
++        }
++    }
+ 
+     const bool wantZarr = parsed.count("zarr-output") > 0;
+     const bool wantTif = parsed.count("tif-output") > 0;
+-    if (!wantZarr && !wantTif) { logPrintf(stderr, "Error: at least one of --zarr-output or --tif-output required\n"); return EXIT_FAILURE; }
++    if (!wantZarr && !wantTif && !dryRun) { logPrintf(stderr, "Error: at least one of --zarr-output or --tif-output required\n"); return EXIT_FAILURE; }
+     const std::string zarrOutputArg = wantZarr ? parsed["zarr-output"].as<std::string>() : "";
+     const std::string tifOutputArg = wantTif ? parsed["tif-output"].as<std::string>() : "";
+ 
+@@ -1405,11 +1562,11 @@ int main(int argc, char *argv[])
+     if (interpolation == vcr::grid::Interpolation::Bicubic)
+         logPrintf(stdout, "Surface interpolation: bicubic\n");
+ 
+-    if (wantZarr) {
++    if (wantZarr && !dryRun) {
+         if (auto p = std::filesystem::path(zarrOutputArg).parent_path(); !p.empty())
+             std::filesystem::create_directories(p);
+     }
+-    if (wantTif) std::filesystem::create_directories(tifOutputArg);
++    if (wantTif && !dryRun) std::filesystem::create_directories(tifOutputArg);
+ 
+     if (int t = parsed["timeout"].as<int>(); t > 0) {
+         logPrintf(stdout, "Timeout: %d minutes\n", t);
+@@ -1422,9 +1579,9 @@ int main(int argc, char *argv[])
+     auto process_one = [&](const std::filesystem::path& seg_folder) -> bool {
+         {
+             std::ostringstream oss;
+-            oss << "Rendering: " << seg_folder.string();
+-            if (wantZarr) oss << " -> " << zarrOutputArg << " (zarr)";
+-            if (wantTif)  oss << " -> " << tifOutputArg << " (tif)";
++            oss << (dryRun ? "Dry run: " : "Rendering: ") << seg_folder.string();
++            if (wantZarr && !dryRun) oss << " -> " << zarrOutputArg << " (zarr)";
++            if (wantTif && !dryRun)  oss << " -> " << tifOutputArg << " (tif)";
+             logPrintf(stdout, "%s\n", oss.str().c_str());
+         }
+ 
+@@ -1560,6 +1717,45 @@ int main(int argc, char *argv[])
+         const std::vector<size_t> chunks0 = {baseZ, std::min(CH, shape0[1]), std::min(CW, shape0[2])};
+         const size_t tilesY = (shape0[1] + chunks0[1] - 1) / chunks0[1];
+         const size_t tilesX = (shape0[2] + chunks0[2] - 1) / chunks0[2];
++
++        // Each part renders a contiguous range of tile rows. With a pyramid the
++        // ranges are multiples of 32 rows, so a part builds levels 1-5 of its rows alone.
++        uint32_t rowsPerPart = uint32_t((tilesY + size_t(numParts) - 1) / size_t(numParts));
++        if (numParts > 1 && wantZarr && wantPyramid)
++            rowsPerPart = (rowsPerPart + 31u) / 32u * 32u;
++        const uint32_t rowStart = std::min(uint32_t(partId) * rowsPerPart, uint32_t(tilesY));
++        const uint32_t rowEnd = std::min(rowStart + rowsPerPart, uint32_t(tilesY));
++
++        // Renders this part's tiles from `array` into the outputs given (none: sample only).
++        const auto surface = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
++        const auto renderInto = [&](vcr::Array& array, vcr::zarr::Writer* zarr,
++                                    std::vector<std::unique_ptr<vcr::sources::TiffWriter>>* tifs) {
++            if (useU16)
++                renderTiles<uint16_t>(*surf, surface, array, sourceType,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
++                    compositeMethod, rotQuad, flip_axis, cvType,
++                    chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
++                    zarr, tifs, quickTif, resumeFlag);
++            else
++                renderTiles<uint8_t>(*surf, surface, array, sourceType,
++                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
++                    accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
++                    compositeMethod, rotQuad, flip_axis, cvType,
++                    chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
++                    zarr, tifs, quickTif, resumeFlag);
++        };
++
++        // ---- --dry-run: the chunks the render reads ----
++        if (dryRun) {
++            const auto start = std::chrono::steady_clock::now();
++            logPrintf(stdout, "[chunks] sampling %zu tiles on fill data to list the chunks the render reads\n",
++                      size_t(rowEnd - rowStart) * tilesX);
++            const auto chunks = renderedChunks(volume, [&](vcr::Array& probe) { renderInto(probe, nullptr, nullptr); });
++            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++            return reportDryRun(volume, source->location, group_idx, chunks, seconds, dryRunJson);
++        }
++
+         std::unique_ptr<vcr::zarr::Writer> dsOut;
+         std::filesystem::path outFilePath(wantZarr ? zarrOutputArg : "/dev/null");
+ 
+@@ -1664,32 +1860,9 @@ int main(int argc, char *argv[])
+         if (wantZarr && wantPyramid && !pre_flag && numParts <= 1 && !resumeFlag)
+             vcr::zarr::createPyramidLevels(outFilePath, outputOptions, kRenderPyramid);
+ 
+-        // Each part renders a contiguous range of tile rows. With a pyramid the
+-        // ranges are multiples of 32 rows, so a part builds levels 1-5 of its rows alone.
+-        uint32_t rowsPerPart = uint32_t((tilesY + size_t(numParts) - 1) / size_t(numParts));
+-        if (numParts > 1 && wantZarr && wantPyramid)
+-            rowsPerPart = (rowsPerPart + 31u) / 32u * 32u;
+-        const uint32_t rowStart = std::min(uint32_t(partId) * rowsPerPart, uint32_t(tilesY));
+-        const uint32_t rowEnd = std::min(rowStart + rowsPerPart, uint32_t(tilesY));
+-
+         // ---- Render pass ----
+         {
+-            const auto surface = renderSurface(*surf, interpolation, scale_seg, hasAffine, affineTransform, levelMap);
+-            auto* tifs = tifWriters.empty() ? nullptr : &tifWriters;
+-            if (useU16)
+-                renderTiles<uint16_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
+-                    accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+-                    compositeMethod, rotQuad, flip_axis, cvType,
+-                    chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+-                    dsOut.get(), tifs, quickTif, resumeFlag);
+-            else
+-                renderTiles<uint8_t>(*surf, surface, volume, sourceType,
+-                    full_size, crop, tgt_size, float(render_scale), num_slices, slice_step,
+-                    accumOffsets, accumType, isCompositeMode, compositeStart, compositeEnd,
+-                    compositeMethod, rotQuad, flip_axis, cvType,
+-                    chunks0[1], chunks0[2], tilesX, rowStart, rowEnd,
+-                    dsOut.get(), tifs, quickTif, resumeFlag);
++            renderInto(volume, dsOut.get(), tifWriters.empty() ? nullptr : &tifWriters);
+             for (auto& writer : tifWriters) writer->finish();
+             tifWriters.clear();
+         }
+diff --git a/volume-cartographer/core/test/CMakeLists.txt b/volume-cartographer/core/test/CMakeLists.txt
+index e1df897e5..15ee439dc 100644
+--- a/volume-cartographer/core/test/CMakeLists.txt
++++ b/volume-cartographer/core/test/CMakeLists.txt
+@@ -542,6 +542,12 @@ if(TARGET vc_render_tifxyz)
+             $<TARGET_FILE:vc_render_tifxyz>)
+     set_tests_properties(test_render_tifxyz_normals PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+     vc_register_ctest(test_render_tifxyz_normals vc_render_tifxyz)
++    add_test(NAME test_render_tifxyz_dry_run
++        COMMAND ${Python3_EXECUTABLE}
++            "${CMAKE_CURRENT_SOURCE_DIR}/test_render_tifxyz_dry_run.py"
++            $<TARGET_FILE:vc_render_tifxyz>)
++    set_tests_properties(test_render_tifxyz_dry_run PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
++    vc_register_ctest(test_render_tifxyz_dry_run vc_render_tifxyz)
+     vc_add_test(NAME test_render_zarr_output)
+     add_dependencies(test_render_zarr_output vc_render_tifxyz)
+     set_tests_properties(test_render_zarr_output PROPERTIES
+diff --git a/volume-cartographer/core/test/test_render_tifxyz_dry_run.py b/volume-cartographer/core/test/test_render_tifxyz_dry_run.py
+new file mode 100644
+index 000000000..d02f0de90
+--- /dev/null
++++ b/volume-cartographer/core/test/test_render_tifxyz_dry_run.py
+@@ -0,0 +1,142 @@
++"""vc_render_tifxyz --dry-run lists exactly the chunks a render of a remote volume downloads.
++
++The volume is served over loopback HTTP. Each case renders with an empty remote cache (a fresh
++HOME) and records every chunk the renderer requests from the server; the chunks --dry-run --json
++listed beforehand must be the same set, no more and no fewer.
++
++Run with: python test_render_tifxyz_dry_run.py /path/to/vc_render_tifxyz"""
++import json, os, subprocess, sys, tempfile, threading, unittest
++from functools import partial
++from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++try:
++    import numpy as np, tifffile, imagecodecs  # noqa: F401  imagecodecs: the renderer writes LZW
++except ImportError as error:
++    print(f"SKIP: {error}")
++    sys.exit(77)
++RENDERER = str(Path(sys.argv.pop(1)).resolve())
++SHAPE, CHUNK = (160, 192, 224), 32  # ZYX voxels; 5 x 6 x 7 chunks
++
++
++class Handler(SimpleHTTPRequestHandler):
++    def log_message(self, *args):
++        pass
++
++    def do_GET(self):
++        self.server.requests.append(self.path)
++        super().do_GET()
++
++
++def make_volume(root):
++    vol = root / "v.zarr"; (vol / "0").mkdir(parents=True)
++    (vol / ".zgroup").write_text('{"zarr_format": 2}')
++    (vol / ".zattrs").write_text(json.dumps({"multiscales": [{"version": "0.4", "name": "v", "axes": [
++        {"name": a, "type": "space", "unit": "micrometer"} for a in "zyx"], "datasets": [
++        {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}]}]}))
++    (vol / "0" / ".zarray").write_text(json.dumps({
++        "zarr_format": 2, "shape": list(SHAPE), "chunks": [CHUNK] * 3, "dtype": "|u1", "compressor": None,
++        "filters": None, "fill_value": 0, "order": "C", "dimension_separator": "."}))
++    z, y, x = np.meshgrid(*(np.arange(n) for n in SHAPE), indexing="ij")
++    data = ((x * 7 + y * 3 + z * 5) % 251).astype(np.uint8)
++    grid = [n // CHUNK for n in SHAPE]
++    for idx in np.ndindex(*grid):
++        if idx == (2, 3, 3):  # one chunk is not stored: it reads as fill, and is requested all the same
++            continue
++        block = data[tuple(slice(i * CHUNK, (i + 1) * CHUNK) for i in idx)]
++        (vol / "0" / ".".join(map(str, idx))).write_bytes(np.ascontiguousarray(block).tobytes())
++    return vol
++
++
++def make_surface(root):
++    # A wavy sheet across most of the volume, so the render crosses many chunks along all axes.
++    mesh = root / "m.tifxyz"; mesh.mkdir()
++    rows, cols, step = 34, 40, 5.0
++    r, c = np.meshgrid(np.arange(rows), np.arange(cols), indexing="ij")
++    x = 12 + c * step
++    y = 10 + r * step
++    z = 80 + 30 * np.sin(c / 7.0) + 12 * np.cos(r / 5.0)
++    x[:6, :6] = -1; y[:6, :6] = -1; z[:6, :6] = -1  # a corner without surface
++    for name, v in (("x", x), ("y", y), ("z", z)):
++        tifffile.imwrite(mesh / f"{name}.tif", v.astype(np.float32))
++    (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz", "type": "seg", "uuid": "s", "scale": [1 / step, 1 / step]}))
++    return mesh
++
++
++class DryRunTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.root = Path(cls.tmp.name)
++        make_volume(cls.root)
++        cls.mesh = make_surface(cls.root)
++        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(cls.root)))
++        cls.server.requests = []
++        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
++        cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}/v.zarr"
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.server.shutdown()
++        cls.tmp.cleanup()
++
++    def run_renderer(self, home, *args):
++        env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), XDG_CONFIG_HOME=str(home / ".config"))
++        result = subprocess.run([RENDERER, "-v", self.url, "-s", str(self.mesh), "--cache-gb", "1", *args],
++                                capture_output=True, text=True, env=env)
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        return result
++
++    def fetched_chunks(self):
++        keys = [p.rsplit("/", 1)[1] for p in self.server.requests if p.startswith("/v.zarr/0/") and not p.endswith(".zarray")]
++        return sorted({tuple(int(i) for i in key.split(".")) for key in keys})
++
++    def dry_run(self, home, args):
++        report = home / "dry.json"
++        self.run_renderer(home, *args, "--dry-run", "--json", str(report))
++        level = json.loads(report.read_text())["levels"][0]
++        return level, sorted(tuple(c["index"]) for c in level["chunk_list"])
++
++    CASES = {
++        "layers": ["-g", "0", "--scale", "1", "-n", "9", "--slice-step", "2"],
++        "half scale, cropped, rotated": ["-g", "0", "--scale", "0.5", "-n", "5", "--crop-x", "20", "--crop-y", "30",
++                                         "--crop-width", "90", "--crop-height", "70", "--rotate", "90", "--flip", "1"],
++        "accumulated": ["-g", "0", "--scale", "1", "-n", "3", "--slice-step", "4", "--accum", "1", "--accum-type", "median"],
++        "composite": ["-g", "0", "--scale", "1", "--composite-start", "-6", "--composite-end", "6", "--accum-type", "max",
++                      "--composite-collapse"],
++        "part 1 of 3": ["-g", "0", "--scale", "1", "-n", "4", "--num-parts", "3", "--part-id", "1"],
++    }
++
++    def test_dry_run_lists_exactly_the_chunks_a_cold_render_downloads(self):
++        for name, args in self.CASES.items():
++            with self.subTest(name), tempfile.TemporaryDirectory() as t:
++                home = Path(t)
++                self.server.requests.clear()
++                level, listed = self.dry_run(home, args)
++                self.assertEqual(self.fetched_chunks(), [], "a dry run downloads no chunk")
++                self.assertFalse((home / "out").exists(), "a dry run writes no output")
++                self.assertEqual(level["chunks"], len(listed))
++                self.assertEqual(level["cached"], 0)
++                self.assertEqual(level["to_download"], len(listed))
++                self.assertGreater(len(listed), 4, "the case reads several chunks")
++
++                self.server.requests.clear()
++                self.run_renderer(home, *args, "--tif-output", str(home / "out"))
++                self.assertEqual(self.fetched_chunks(), listed, "the chunks the render downloads")
++
++                # Everything is cached now (the stored chunks and the absent one's marker).
++                level, again = self.dry_run(home, args)
++                self.assertEqual(again, listed)
++                self.assertEqual((level["cached"], level["to_download"]), (len(listed), 0))
++
++    def test_flags_that_cannot_be_combined(self):
++        with tempfile.TemporaryDirectory() as t:
++            env = dict(os.environ, HOME=t)
++            for extra in (["--dry-run", "--pre"], ["--dry-run", "--resume"], ["--json", "x.json"]):
++                result = subprocess.run([RENDERER, "-v", self.url, "-s", str(self.mesh), "-g", "0", "--scale", "1",
++                                         "--tif-output", str(Path(t) / "o"), *extra], capture_output=True, text=True, env=env)
++                self.assertNotEqual(result.returncode, 0, extra)
++                self.assertIn("Error", result.stderr, extra)
++
++
++if __name__ == "__main__":
++    unittest.main()

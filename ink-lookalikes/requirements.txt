@@ -1,0 +1,4 @@
+numpy>=2.0
+scipy>=1.11
+matplotlib       # only for the pictures
+# torch>=2.4      # only to ask the network again (python -m lookalikes ask)

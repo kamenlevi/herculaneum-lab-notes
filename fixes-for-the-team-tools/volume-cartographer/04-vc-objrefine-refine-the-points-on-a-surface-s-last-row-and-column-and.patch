@@ -1,0 +1,90 @@
+vc_objrefine: refine the points on a surface's last row and column and around its holes
+
+refine_surface skipped every point that is not the top-left corner of a
+complete quad (loc_valid), so a tifxyz or stored surface came back with
+its last row and column, and the points along the top and left edges of
+each hole, left where they were while the rest moved along the normal:
+a step at the border of every refined surface.
+
+Every valid point is refined now. Its normal is the one of the quad to
+its bottom right, as before, or else of another quad the point is a
+corner of, read just inside that quad; a point with no complete quad
+keeps its place. Points that were refined before are unchanged.
+
+diff --git a/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp b/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
+index 68d0089d9..c66edde0f 100644
+--- a/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
++++ b/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
+@@ -358,13 +358,26 @@ std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader,
+             for (int x = 0; x < cols; ++x) {
+                 if (failed.load(std::memory_order_relaxed)) continue;
+                 try {
+-                    if (!loc_valid(original, cv::Vec2d(y, x))) {
++                    // Every valid point, the last row and column and the
++                    // edges of holes included (loc_valid would need the
++                    // whole quad to the point's bottom right).
++                    if (!vc::geometry::validSurfacePoint(original(y, x))) {
+                         continue;
+                     }
++                    // The normal of the quad to the point's bottom right, or
++                    // else of another quad it is a corner of, just inside it.
++                    constexpr float kInside = 1.0f / 64.0f;
++                    const float normalGrid[4][2]{{float(x), float(y)},
++                                                 {float(x) - kInside, float(y)},
++                                                 {float(x), float(y) - kInside},
++                                                 {float(x) - kInside, float(y) - kInside}};
+                     cv::Vec3f normal;
+-                    const float normalGrid[]{float(x),float(y)};
+-                    surf.pointSurface()->pointsAt(normalGrid,1,nullptr,normal.val);
+-                    if (!normal_is_valid(normal)) {
++                    bool hasNormal = false;
++                    for (const auto& grid : normalGrid) {
++                        surf.pointSurface()->pointsAt(grid, 1, nullptr, normal.val);
++                        if ((hasNormal = normal_is_valid(normal))) break;
++                    }
++                    if (!hasNormal) {
+                         continue;
+                     }
+                     const cv::Vec3f& point = original(y, x);
+diff --git a/volume-cartographer/core/test/test_tool_store_modes.cpp b/volume-cartographer/core/test/test_tool_store_modes.cpp
+index e15877c70..b3b1d9c65 100644
+--- a/volume-cartographer/core/test/test_tool_store_modes.cpp
++++ b/volume-cartographer/core/test/test_tool_store_modes.cpp
+@@ -361,6 +361,37 @@ TEST_CASE("vc_objrefine retains fractional intensities when computing offsets")
+     CHECK(z == doctest::Approx(expected).epsilon(1e-5));
+ }
+ 
++TEST_CASE("vc_objrefine moves the points on a surface's last row and column and around its holes")
++{
++    Fixture f;
++    writeRampVolume(f.dir / "volume.zarr");
++    cv::Mat_<cv::Vec3f> points = load_quad_from_tifxyz(f.tifxyz)->rawPoints().clone();
++    points(5, 7) = {-1.f, -1.f, -1.f};  // a hole
++    QuadSurface(points, {0.25f, 0.25f}).save(f.dir / "holed.tifxyz", true);
++    // A single layer at offset 0: every refined point moves by border_off along its normal.
++    std::ofstream(f.dir / "params.json") << R"({"refine": true, "start": 0, "stop": 0, "step": 1, "r": 1,
++        "border_off": 1, "scale_group": "0", "reader_scale": 1})";
++    run(tool("VC_OBJREFINE_BIN") + " \"" + (f.dir / "volume.zarr").string() + "\" \"" +
++        (f.dir / "holed.tifxyz").string() + "\" \"" + (f.dir / "refined").string() + "\" \"" +
++        (f.dir / "params.json").string() + "\"", f.dir / "holed.log");
++    const auto refined = load_quad_from_tifxyz(f.dir / "refined");
++    const cv::Mat_<cv::Vec3f>& out = *refined->rawPointsPtr();
++    REQUIRE(out.size() == points.size());
++    int valid = 0;
++    for (int r = 0; r < points.rows; ++r)
++        for (int c = 0; c < points.cols; ++c) {
++            CAPTURE(r);
++            CAPTURE(c);
++            if (points(r, c)[0] == -1.f) {
++                CHECK(out(r, c)[0] == -1.f);
++                continue;
++            }
++            ++valid;
++            CHECK(std::abs(cv::norm(out(r, c) - points(r, c)) - 1.0) < 1e-3);
++        }
++    CHECK(valid == 12 * 16 - 2);
++}
++
+ TEST_CASE("vc_grow_seg_from_segments grows a stored surface from stored sources")
+ {
+     // The growth itself is not repeatable (unseeded rand() and OpenMP), so this

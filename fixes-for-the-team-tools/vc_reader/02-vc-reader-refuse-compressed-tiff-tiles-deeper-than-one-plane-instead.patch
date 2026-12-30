@@ -1,0 +1,46 @@
+vc_reader: refuse compressed TIFF tiles deeper than one plane instead of returning stale memory
+
+libtiff's TIFFReadEncodedTile decodes at most TIFFTileSize bytes, and that size
+leaves out TileDepth, so of a compressed volumetric tile (tifffile
+imwrite(..., tile=(d, h, w), compression=...)) only the first plane was
+decoded; the other d - 1 planes of each tile were returned from an
+uninitialized buffer. About (1 - 1/d) of the voxels came back wrong, with no
+error, from images.read and from windows of images.open. Uncompressed deep
+tiles are read straight from the file and stay supported; compressed ones
+now raise ValueError naming TileDepth.
+
+diff --git a/vc_reader/src/cpp/sources/image_file.cpp b/vc_reader/src/cpp/sources/image_file.cpp
+index 0f33f2bc4..f0637b76e 100644
+--- a/vc_reader/src/cpp/sources/image_file.cpp
++++ b/vc_reader/src/cpp/sources/image_file.cpp
+@@ -1003,6 +1003,9 @@ Block ImageFile::region(std::int64_t pageIndex, const std::vector<PageSlice>& sl
+         regionBytes *= std::size_t(normalized[i]);
+     }
+     const bool raw = layout.compression == COMPRESSION_NONE && layout.bits >= 8;
++    // libtiff decodes one plane of a tile (TIFFTileSize leaves out TileDepth): the rest of a deeper one would stay undecoded.
++    if (!raw && tileDepth > 1)
++        bad("TIFF tiles of " + std::to_string(tileDepth) + " planes (TileDepth) can be read only uncompressed");
+     if (!raw && !TIFFIsCODECConfigured(std::uint16_t(layout.compression)))
+         bad("TIFF codec " + std::to_string(layout.compression) + " is not available in this build of libtiff");
+     const std::size_t pageSamples = std::size_t(shape[4]);
+diff --git a/vc_reader/tests/test_images.py b/vc_reader/tests/test_images.py
+index d07d111bb..a95df8106 100644
+--- a/vc_reader/tests/test_images.py
++++ b/vc_reader/tests/test_images.py
+@@ -132,6 +132,16 @@ def test_page_outside_a_stack(tmp_path):
+             images.read(tmp_path / 's.tif', page=page)
+ 
+ 
++def test_volumetric_tiles(tmp_path):
++    volume = np.arange(8 * 32 * 48, dtype=np.uint16).reshape(8, 32, 48)
++    tifffile.imwrite(tmp_path / 'raw.tif', volume, tile=(4, 16, 16))
++    assert np.array_equal(images.read(tmp_path / 'raw.tif'), volume)
++    # libtiff decodes one plane of a compressed tile; the others must not come back as stale memory.
++    tifffile.imwrite(tmp_path / 'zlib.tif', volume, tile=(4, 16, 16), compression='zlib')
++    with pytest.raises(ValueError, match='TileDepth'):
++        images.read(tmp_path / 'zlib.tif')
++
++
+ def test_memmap(tmp_path):
+     image = np.arange(4000 * 300, dtype=np.uint16).reshape(4000, 300)
+     images.write_tiff(tmp_path / 'm.tif', image)

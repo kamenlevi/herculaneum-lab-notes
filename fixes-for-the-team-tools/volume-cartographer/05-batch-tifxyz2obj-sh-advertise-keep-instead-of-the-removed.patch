@@ -1,0 +1,55 @@
+batch_tifxyz2obj.sh: advertise --keep instead of the removed --decimate
+
+The script's help and example pass --decimate to vc_tifxyz2obj, which
+replaced that option with --keep=<p> and now stops with "unknown
+option '--decimate'", so the documented example fails on every folder.
+The help now lists --keep=<p> and the example uses it.
+
+The extra arguments are also passed on as an array, so an argument
+with spaces reaches vc_tifxyz2obj in one piece.
+
+diff --git a/volume-cartographer/scripts/batch_tifxyz2obj.sh b/volume-cartographer/scripts/batch_tifxyz2obj.sh
+index e6ab57928..240be0b3e 100755
+--- a/volume-cartographer/scripts/batch_tifxyz2obj.sh
++++ b/volume-cartographer/scripts/batch_tifxyz2obj.sh
+@@ -14,17 +14,17 @@ if [ "$#" -lt 2 ]; then
+     echo "Additional arguments (optional) will be passed to vc_tifxyz2obj:"
+     echo "  --normalize-uv : Normalize UVs to [0,1] range"
+     echo "  --align-grid   : Align grid Z only (flatten Z per row)"
+-    echo "  --decimate [n] : Reduce points by ~90% per iteration (default n=1)"
++    echo "  --keep=<p>     : Percent of source points to keep (1..100)"
+     echo "  --clean [K]    : Remove outlier points; K is sigma multiplier (default 5.0)"
+     echo ""
+-    echo "Example: $0 /path/to/input /path/to/output --normalize-uv --decimate 1"
++    echo "Example: $0 /path/to/input /path/to/output --normalize-uv --keep=25"
+     exit 1
+ fi
+ 
+ INPUT_FOLDER="$1"
+ OUTPUT_FOLDER="$2"
+ shift 2
+-EXTRA_ARGS="$@"
++EXTRA_ARGS=("$@")
+ 
+ # Validate input folder exists
+ if [ ! -d "$INPUT_FOLDER" ]; then
+@@ -56,8 +56,8 @@ fi
+ echo "Using vc_tifxyz2obj: $VC_TIFXYZ2OBJ"
+ echo "Input folder: $INPUT_FOLDER"
+ echo "Output folder: $OUTPUT_FOLDER"
+-if [ -n "$EXTRA_ARGS" ]; then
+-    echo "Extra arguments: $EXTRA_ARGS"
++if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
++    echo "Extra arguments: ${EXTRA_ARGS[*]}"
+ fi
+ echo ""
+ 
+@@ -81,7 +81,7 @@ while IFS= read -r -d '' dir; do
+         echo "    Output: $output_obj"
+ 
+         # Run vc_tifxyz2obj
+-        if $VC_TIFXYZ2OBJ "$dir" "$output_obj" $EXTRA_ARGS; then
++        if $VC_TIFXYZ2OBJ "$dir" "$output_obj" "${EXTRA_ARGS[@]}"; then
+             processed=$((processed + 1))
+             echo "    ✓ Success"
+         else

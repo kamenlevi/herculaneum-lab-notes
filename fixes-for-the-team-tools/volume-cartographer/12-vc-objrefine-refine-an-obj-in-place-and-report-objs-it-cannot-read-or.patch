@@ -1,0 +1,131 @@
+vc_objrefine: refine an OBJ in place, and report OBJs it cannot read or write
+
+OBJ mode opened (and so truncated) the output before reading the input:
+with the same path for both, as when refining a file in place, the OBJ
+was emptied, then read as having no vertices, and the run exited 0. Its
+write was never checked either, and an input it could not use (missing,
+or without a normal per vertex) ended in an uncaught exception (abort)
+instead of an error message.
+
+The OBJ is now written to "<output>.tmp" after the refinement and moved
+over the output once written whole; a write that fails leaves the
+output alone and exits 1, as do inputs it cannot read.
+
+diff --git a/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp b/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
+index c66edde0f..5727bd30b 100644
+--- a/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
++++ b/volume-cartographer/apps/src/ObjAlphaCompRefinement.cpp
+@@ -269,7 +269,10 @@ int process_obj(const std::string& src,
+                 const RefinementConfig& cfg)
+ {
+     std::ifstream obj(src);
+-    std::ofstream out(tgt);
++    if (!obj) {
++        std::cerr << "failed to open obj: " << src << std::endl;
++        return EXIT_FAILURE;
++    }
+     std::string line;
+     std::string last_line;
+     int v_count = 0;
+@@ -311,6 +314,14 @@ int process_obj(const std::string& src,
+         return EXIT_FAILURE;
+     }
+ 
++    // Written next to the target and moved over it once whole, so the
++    // target may be the source itself and a failed write leaves it alone.
++    const std::string tmp = tgt + ".tmp";
++    std::ofstream out(tmp);
++    if (!out) {
++        std::cerr << "failed to write obj: " << tmp << std::endl;
++        return EXIT_FAILURE;
++    }
+     obj.clear();
+     obj.seekg(0);
+     int v_counter = 0;
+@@ -329,7 +340,13 @@ int process_obj(const std::string& src,
+         else
+             out << line << "\n";
+     }
+-
++    out.close();
++    std::error_code ec;
++    if (!out || obj.bad() || (std::filesystem::rename(tmp, tgt, ec), ec)) {
++        std::cerr << "failed to write obj: " << tgt << std::endl;
++        std::filesystem::remove(tmp, ec);
++        return EXIT_FAILURE;
++    }
+     return EXIT_SUCCESS;
+ }
+ 
+@@ -557,15 +574,18 @@ int main(int argc, char *argv[])
+     }
+ 
+     int ret = EXIT_FAILURE;
+-    const SurfaceInputType inputType = detect_surface_type(surface_src);
+-
+-    switch (inputType) {
+-        case SurfaceInputType::Obj:
+-            ret = process_obj(surface_src.string(), surface_dst.string(), reader, cfg);
+-            break;
+-        case SurfaceInputType::Tifxyz:
+-            ret = process_tifxyz(surface_src, surface_dst, reader, cfg);
+-            break;
++    try {
++        switch (detect_surface_type(surface_src)) {
++            case SurfaceInputType::Obj:
++                ret = process_obj(surface_src.string(), surface_dst.string(), reader, cfg);
++                break;
++            case SurfaceInputType::Tifxyz:
++                ret = process_tifxyz(surface_src, surface_dst, reader, cfg);
++                break;
++        }
++    } catch (const std::exception& e) {
++        std::cerr << "failed to refine " << surface_src << ": " << e.what() << std::endl;
++        ret = EXIT_FAILURE;
+     }
+ 
+     return ret;
+diff --git a/volume-cartographer/core/test/test_tool_store_modes.cpp b/volume-cartographer/core/test/test_tool_store_modes.cpp
+index b3b1d9c65..05fe10dc1 100644
+--- a/volume-cartographer/core/test/test_tool_store_modes.cpp
++++ b/volume-cartographer/core/test/test_tool_store_modes.cpp
+@@ -392,6 +392,39 @@ TEST_CASE("vc_objrefine moves the points on a surface's last row and column and
+     CHECK(valid == 12 * 16 - 2);
+ }
+ 
++TEST_CASE("vc_objrefine refines an OBJ in place and reports one it cannot read")
++{
++    Fixture f;
++    writeRampVolume(f.dir / "volume.zarr");
++    std::ofstream(f.dir / "params.json") << R"({"refine": true, "start": 0, "stop": 0, "step": 1, "r": 0,
++        "border_off": 1, "scale_group": "0", "reader_scale": 1})";
++    const auto command = [&](const fs::path& in, const fs::path& out) {
++        return tool("VC_OBJREFINE_BIN") + " \"" + (f.dir / "volume.zarr").string() + "\" \"" + in.string() + "\" \"" +
++               out.string() + "\" \"" + (f.dir / "params.json").string() + "\"";
++    };
++    // The output may be the input: it was truncated before it was read.
++    const fs::path obj = f.dir / "inplace.obj";
++    std::ofstream(obj) << "v 10 10 10.25\nvn 0 0 1\nf 1 1 1\n";
++    run(command(obj, obj), f.dir / "inplace.log");
++    std::ifstream refined(obj);
++    std::string tag;
++    double x = 0, y = 0, z = 0;
++    REQUIRE(bool(refined >> tag >> x >> y >> z));
++    CHECK(tag == "v");
++    CHECK(z == doctest::Approx(11.25));  // offset 0, border_off 1 along +z
++    CHECK(!fs::exists(f.dir / "inplace.obj.tmp"));
++
++    // A missing input, and an OBJ without a normal per vertex, are errors.
++    for (const auto& [in, contents] : {std::pair<std::string, std::string>{"missing.obj", ""},
++                                       std::pair<std::string, std::string>{"no-normals.obj", "v 1 2 3\nf 1 1 1\n"}}) {
++        if (!contents.empty()) std::ofstream(f.dir / in) << contents;
++        const auto log = f.dir / (in + ".log");
++        const int status = std::system((command(f.dir / in, f.dir / ("out-" + in)) + " > \"" + log.string() + "\" 2>&1").c_str());
++        CHECK_MESSAGE(status != 0, in);
++        CHECK_MESSAGE(readFile(log).find("failed to") != std::string::npos, in);  // reported, not aborted
++    }
++}
++
+ TEST_CASE("vc_grow_seg_from_segments grows a stored surface from stored sources")
+ {
+     // The growth itself is not repeatable (unseeded rand() and OpenMP), so this

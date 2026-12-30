@@ -1,0 +1,151 @@
+spiral-fitting: flatten_spiral_checkpoint reads fits at fit_volume_level >= 1 in their own frame
+
+The checkpoint's model lives in fit-volume voxels (2^fit_volume_level
+reference voxels each), but the script read umbilicus.json unscaled, so the
+rebuilt transform turned around an axis 2^level too far from the scroll
+centre, and it wrote the surface in fit voxels. It now scales the umbilicus
+as the fitter does and writes the surface in reference voxels with the
+given --voxel-size-um, like the fitter's own exports. Level-0 fits are
+unchanged.
+
+diff --git a/spiral-fitting/flatten_spiral_checkpoint.py b/spiral-fitting/flatten_spiral_checkpoint.py
+index 3abe6e48e..c433fd337 100755
+--- a/spiral-fitting/flatten_spiral_checkpoint.py
++++ b/spiral-fitting/flatten_spiral_checkpoint.py
+@@ -37,6 +37,7 @@ from checkpoint_io import load_checkpoint_cpu
+ from sample_spiral import get_spiral_yxs
+ from tifxyz import save_combined_tifxyz
+ from devices import fit_device
++from fit_session import fit_level_scale
+ from transforms import SpiralAndTransform
+ from umbilicus import json_umbilicus_z_to_yx
+ 
+@@ -146,8 +147,10 @@ def _build_model(
+         raise ValueError("checkpoint has an invalid model z range or state")
+ 
+     z_values = np.arange(z_begin, z_end)
++    # The model lives in fit-volume voxels (2^fit_volume_level reference voxels each);
++    # umbilicus.json is in reference voxels, as the fitter reads it.
+     centre = json_umbilicus_z_to_yx(
+-        str(umbilicus_path), coordinate_scale=1.0)
++        str(umbilicus_path), coordinate_scale=1.0 / fit_level_scale(config))
+     umbilicus_zyx = torch.from_numpy(np.concatenate([
+         z_values[:, None], centre(z_values),
+     ], axis=-1).astype(np.float32)).to(device)
+@@ -240,17 +243,24 @@ def _export_source_surface(
+             flush=True)
+ 
+     surface_id = "spiral-checkpoint.tifxyz"
++    # The grids are in fit voxels; the surface is written in the reference
++    # volume's (voxel_size_um's) voxels, like the fitter's own exports. The
++    # checkpoint's base_shape_zyx is the fit level's, so it is only written
++    # for a fit at the reference level.
++    level_scale = fit_level_scale(config)
+     manifest = save_combined_tifxyz(
+         winding_grids,
+         destination,
+         surface_id,
+         step,
+-        voxel_size_um,
++        voxel_size_um * level_scale,
+         source="flatten_spiral_checkpoint.py",
+         z_direction_is_top_to_bottom=checkpoint.get("z_direction_is_top_to_bottom"),
+         first_winding=first,
+         cleanup_erosion_cells=3,
+-        base_shape_zyx=checkpoint.get("base_shape_zyx"),
++        base_shape_zyx=(
++            checkpoint.get("base_shape_zyx") if level_scale == 1 else None),
++        coordinate_scale=level_scale,
+     )
+     del transform, model, dr_per_winding, winding_grids
+     gc.collect()
+diff --git a/spiral-fitting/tests/test_flatten_spiral_checkpoint.py b/spiral-fitting/tests/test_flatten_spiral_checkpoint.py
+index 39f557526..fb379c3ec 100644
+--- a/spiral-fitting/tests/test_flatten_spiral_checkpoint.py
++++ b/spiral-fitting/tests/test_flatten_spiral_checkpoint.py
+@@ -72,3 +72,85 @@ def test_store_surface_copies_where_symlinks_are_refused(tmp_path, monkeypatch):
+     segment = (tmp_path / "objects" / ref["type"] / ref["hash"].removeprefix("md5:")
+                / "segment-0001" / "segment")
+     assert (segment / "meta.json").read_text(encoding="utf-8") == "{}"
++
++
++class _IdentityTransform:
++    def inv(self, points):
++        return points
++
++
++class _FakeModel:
++    def get_slice_to_spiral_transform(self):
++        return _IdentityTransform()
++
++    def get_dr_per_winding(self):
++        import torch
++        return torch.tensor(5.0)
++
++
++def _level_checkpoint(level):
++    config = {f"model_{key}": 1 for key in MODEL_CONFIG_KEYS}
++    config.update({
++        "fit_volume_level": level,
++        "model_flow_bounds_radius": 100,
++        "model_flow_bounds_z_margin": 0,
++        "output_step_size": 20,
++        "output_first_winding": 1,
++        "shell_outer_winding_idx": 2,
++    })
++    checkpoint = {
++        "cfg": config, "z_begin": 0, "z_end": 40,
++        "spiral_and_transform": {}, "base_shape_zyx": [50, 60, 70],
++    }
++    return checkpoint, _checkpoint_config(checkpoint)
++
++
++@pytest.mark.parametrize("level", [0, 1, 2])
++def test_build_model_puts_the_umbilicus_in_fit_level_voxels(tmp_path, monkeypatch, level):
++    import flatten_spiral_checkpoint as fsc
++    umbilicus = tmp_path / "umbilicus.json"
++    umbilicus.write_text(json.dumps({"control_points": [
++        {"z": 0, "y": 400, "x": 800}, {"z": 400, "y": 400, "x": 800}]}))
++    captured = {}
++
++    class _FakeSpiralAndTransform:
++        def __init__(self, **kwargs):
++            captured.update(kwargs)
++
++        def to(self, device):
++            return self
++
++        def load_state_dict(self, state):
++            pass
++
++        def eval(self):
++            pass
++
++    monkeypatch.setattr(fsc, "SpiralAndTransform", _FakeSpiralAndTransform)
++    checkpoint, config = _level_checkpoint(level)
++    fsc._build_model(checkpoint, config, umbilicus, fsc.torch.device("cpu"))
++    umb = captured["umbilicus_zyx"].numpy()
++    scale = 1 << level
++    assert umb[0].tolist() == [0.0, 400.0 / scale, 800.0 / scale]
++
++
++@pytest.mark.parametrize("level", [0, 1])
++def test_export_writes_the_surface_in_reference_voxels(tmp_path, monkeypatch, level):
++    import flatten_spiral_checkpoint as fsc
++    captured = {}
++
++    def fake_save(winding_grids, path, uuid, step, voxel_size_um, source, **kwargs):
++        captured.update(step=step, voxel_size_um=voxel_size_um, **kwargs)
++        return {"surface_path": str(tmp_path / uuid)}
++
++    monkeypatch.setattr(fsc, "_build_model", lambda *a, **k: _FakeModel())
++    monkeypatch.setattr(fsc, "save_combined_tifxyz", fake_save)
++    checkpoint, config = _level_checkpoint(level)
++    fsc._export_source_surface(
++        checkpoint, config, tmp_path / "umbilicus.json", tmp_path / "out",
++        device=fsc.torch.device("cpu"), voxel_size_um=7.91, chunk_size=1024)
++    scale = 1 << level
++    # save_combined_tifxyz takes fit-voxel values and writes them coordinate_scale times finer.
++    assert captured["coordinate_scale"] == scale
++    assert captured["voxel_size_um"] / captured["coordinate_scale"] == pytest.approx(7.91)
++    assert captured["base_shape_zyx"] == ([50, 60, 70] if level == 0 else None)

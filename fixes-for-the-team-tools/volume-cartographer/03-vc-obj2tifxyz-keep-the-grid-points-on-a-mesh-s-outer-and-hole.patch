@@ -1,0 +1,192 @@
+vc_obj2tifxyz: keep the grid points on a mesh's outer and hole edges
+
+The UV rasterizer applied a top-left fill rule: a grid point exactly on
+a triangle edge was taken only when the edge was top-left. On a shared
+edge the neighbour claims it, but on the mesh's outer boundary and the
+edges of its holes nobody does, so those points came back invalid.
+Grids whose points coincide with the mesh's vertices and edges lose
+whole rows and columns this way: an OBJ written by vc_tifxyz2obj and
+read back by vc_obj2tifxyz (with or without --tifxyz-source) misses its
+first row and last column and the bottom/right edges of every hole.
+flatboi rasterizes with the same code and loses the boundary vertices
+that land on its grid (at least those that set the grid's bounds).
+
+Points on an edge now belong to the triangle; the existing "first
+triangle wins" check already gives each shared-edge point one owner,
+and either triangle's barycentric mix on a shared edge is the same.
+
+The mesh tool output test's jittered sheet has its first vertex row at
+a constant vt, so its grid row 0 lies on the top edge: 124 of its
+points are now kept and every other point is unchanged.
+
+diff --git a/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp b/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
+index 36dfbb2fc..5e6bf87b4 100644
+--- a/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
++++ b/volume-cartographer/core/include/vc/core/util/SurfaceMeshing.hpp
+@@ -70,7 +70,8 @@ bool readUvObj(const std::string& path, UvMesh& mesh);
+ 
+ // Rasterizes a UV-mapped triangle mesh onto a regular grid spanning its UV
+ // bounds; each grid point takes the barycentric mix of its triangle's 3D
+-// corners (exact fixed-point coverage, top-left fill rule, first triangle wins).
++// corners (exact fixed-point coverage, points on an edge included, first
++// triangle wins).
+ class UvGridRasterizer {
+ public:
+     void setUVMetric(bool v) { uv_is_metric = v; }
+diff --git a/volume-cartographer/core/src/SurfaceMeshing.cpp b/volume-cartographer/core/src/SurfaceMeshing.cpp
+index 36d8506ca..ada398003 100644
+--- a/volume-cartographer/core/src/SurfaceMeshing.cpp
++++ b/volume-cartographer/core/src/SurfaceMeshing.cpp
+@@ -186,12 +186,6 @@ long long edgeFn(long long ax, long long ay,
+     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+ }
+ 
+-// Top-left edge predicate for the fill rule. Antisymmetric under edge
+-// reversal, so the two triangles sharing an edge make opposite choices and
+-// each on-edge pixel is claimed exactly once.
+-bool isTopLeft(long long dx, long long dy) {
+-    return dy < 0 || (dy == 0 && dx < 0);
+-}
+ }
+ 
+ void UvGridRasterizer::setMesh(std::vector<cv::Vec3f> vertices_, std::vector<cv::Vec2f> uvs_, std::vector<UvFace> faces_)
+@@ -490,9 +484,8 @@ void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFa
+     // Map UVs into grid space in double, then snap each vertex to a
+     // fixed-point sub-pixel grid. Integer edge functions then make the
+     // inclusion test exact (no float rounding, identical on every
+-    // architecture); the top-left fill rule assigns each pixel that lands
+-    // on a shared edge to exactly one triangle, so a grid-aligned surface
+-    // is covered without the periodic gaps a float barycentric test left.
++    // architecture), so a grid-aligned surface is covered without the
++    // periodic gaps a float barycentric test left.
+     const double rx = std::max<double>(uv_max[0] - uv_min[0], 1e-12);
+     const double ry = std::max<double>(uv_max[1] - uv_min[1], 1e-12);
+     long long X[3], Y[3];
+@@ -506,7 +499,7 @@ void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFa
+     }
+ 
+     // Twice the signed area. Zero -> degenerate (covers nothing).
+-    // Normalize to CCW so the top-left rule has a consistent orientation.
++    // Normalize to CCW so the edge weights are non-negative inside.
+     long long area2 = edgeFn(X[0], Y[0], X[1], Y[1], X[2], Y[2]);
+     if (area2 == 0) {
+         return;
+@@ -517,13 +510,6 @@ void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFa
+         area2 = -area2;
+     }
+ 
+-    // Top-left bias per edge: a pixel exactly on an edge (w == 0) is
+-    // included only when that edge is top-left. Folding the bias into the
+-    // comparison turns the rule into a single (w + bias) >= 0 test.
+-    const long long bias0 = isTopLeft(X[2] - X[1], Y[2] - Y[1]) ? 0 : -1; // edge B->C
+-    const long long bias1 = isTopLeft(X[0] - X[2], Y[0] - Y[2]) ? 0 : -1; // edge C->A
+-    const long long bias2 = isTopLeft(X[1] - X[0], Y[1] - Y[0]) ? 0 : -1; // edge A->B
+-
+     // Bounding box on the pixel grid.
+     const int min_x = std::max(0, static_cast<int>(std::floor(std::min({gx[0], gx[1], gx[2]}))));
+     const int max_x = std::min(grid_size[0] - 1, static_cast<int>(std::ceil(std::max({gx[0], gx[1], gx[2]}))));
+@@ -538,7 +524,12 @@ void UvGridRasterizer::rasterizeTriangle(cv::Mat_<cv::Vec3f>& points, const UvFa
+             const long long w0 = edgeFn(X[1], Y[1], X[2], Y[2], Px, Py); // weight of vertex 0
+             const long long w1 = edgeFn(X[2], Y[2], X[0], Y[0], Px, Py); // weight of vertex 1
+             const long long w2 = edgeFn(X[0], Y[0], X[1], Y[1], Px, Py); // weight of vertex 2
+-            if ((w0 + bias0) < 0 || (w1 + bias1) < 0 || (w2 + bias2) < 0) {
++            // A point exactly on an edge (w == 0) belongs to the triangle:
++            // a top-left fill rule would leave the points on the mesh's
++            // outer and hole boundaries (which no neighbour claims) empty.
++            // Points on shared edges get the same barycentric mix from
++            // either triangle; the first one keeps them.
++            if (w0 < 0 || w1 < 0 || w2 < 0) {
+                 continue;
+             }
+             if (vc::geometry::validSurfacePoint(points(y, x))) {
+diff --git a/volume-cartographer/core/test/test_mesh_tool_outputs.cpp b/volume-cartographer/core/test/test_mesh_tool_outputs.cpp
+index d00b0d980..e63249882 100644
+--- a/volume-cartographer/core/test/test_mesh_tool_outputs.cpp
++++ b/volume-cartographer/core/test/test_mesh_tool_outputs.cpp
+@@ -372,7 +372,10 @@ TEST_CASE("vc_obj2tifxyz and vc_obj2tifxyz_legacy rasterize an OBJ")
+     run(tool("VC_OBJ2TIFXYZ_BIN") + " " + quoted(dir.path / "sheet.obj") + " " + quoted(dir.path / "modern") + " 4",
+         dir.path / "modern.log");
+     const auto modern = load_quad_from_tifxyz(dir.path / "modern");
+-    checkStats(stats(*modern->rawPointsPtr(), validPoint), GridStats{99, 126, 11136, {727999.00440979004, 805493.74280548096, 455152.21654510498}, {1124922.4311063644, 1261103.0851978033, 700345.92459452897}}, 3);
++    // The sheet's first vertex row has vt y = 0.29 throughout: grid row 0 lies on
++    // the mesh's top edge and is covered (124 of its points; columns 0 and 125
++    // fall outside the jittered side edges).
++    checkStats(stats(*modern->rawPointsPtr(), validPoint), GridStats{99, 126, 11260, {736059.79627609253, 812933.74220657349, 460191.32191085815}, {1133525.3403558205, 1269008.3514564899, 705699.97792608757}}, 3);
+ 
+     run(tool("VC_OBJ2TIFXYZ_LEGACY_BIN") + " " + quoted(dir.path / "sheet.obj") + " " + quoted(dir.path / "legacy") + " 1.5",
+         dir.path / "legacy.log");
+diff --git a/volume-cartographer/core/test/test_surface_meshing.cpp b/volume-cartographer/core/test/test_surface_meshing.cpp
+index d696439dd..edb364a35 100644
+--- a/volume-cartographer/core/test/test_surface_meshing.cpp
++++ b/volume-cartographer/core/test/test_surface_meshing.cpp
+@@ -4,9 +4,11 @@
+ #include <doctest/doctest.h>
+ 
+ #include "vc/core/util/SurfaceMeshing.hpp"
++#include "vc/core/util/QuadSurface.hpp"
+ 
+ #include <filesystem>
+ #include <fstream>
++#include <memory>
+ 
+ using namespace vc::meshing;
+ 
+@@ -175,3 +177,58 @@ TEST_CASE("readUvObj reads vertices, UVs and the first three corners of each fac
+     UvMesh missing;
+     CHECK_FALSE(readUvObj(path.string(), missing));
+ }
++
++TEST_CASE("UvGridRasterizer keeps the points on a mesh's outer and hole edges")
++{
++    // A grid with a hole, meshed and UV-mapped as vc_tifxyz2obj writes it
++    // (vt = (col, row) / scale), so its grid points lie exactly on the
++    // mesh's vertices and edges.
++    const cv::Vec2f scale(0.5f, 0.5f);
++    auto points = sheet(6, 7);
++    invalidate(points, 2, 3);
++    const auto grid = meshGrid(points);
++    std::vector<cv::Vec2f> uvs;
++    for (const auto& cell : grid.cells) uvs.push_back({cell[1] / scale[0], cell[0] / scale[1]});
++    std::vector<UvFace> faces;
++    for (const auto& f : grid.faces) faces.push_back({{f[0], f[1], f[2]}, {f[0], f[1], f[2]}});
++
++    // Back onto the source grid (vc_obj2tifxyz --tifxyz-source): every point
++    // comes back, the hole stays a hole.
++    UvGridRasterizer source;
++    source.setMesh(grid.positions, uvs, faces);
++    source.setSrcScale(scale);
++    source.determineGridDimensions(1.f);
++    std::unique_ptr<QuadSurface> back(source.createQuadSurface(1.f));
++    const cv::Mat_<cv::Vec3f>& out = *back->rawPointsPtr();
++    REQUIRE(out.rows == points.rows);
++    REQUIRE(out.cols == points.cols);
++    for (int r = 0; r < out.rows; ++r)
++        for (int c = 0; c < out.cols; ++c) {
++            CAPTURE(r);
++            CAPTURE(c);
++            if (r == 2 && c == 3) {
++                CHECK(out(r, c)[0] == -1.f);
++                continue;
++            }
++            REQUIRE(out(r, c)[0] != -1.f);
++            CHECK(cv::norm(out(r, c) - points(r, c)) < 1e-4);
++        }
++
++    // Metric mode (one cell per UV unit): the first and last rows and
++    // columns are covered too.
++    UvGridRasterizer metric;
++    metric.setMesh(grid.positions, uvs, faces);
++    metric.determineGridDimensions(1.f);
++    std::unique_ptr<QuadSurface> flat(metric.createQuadSurface(1.f));
++    const cv::Mat_<cv::Vec3f>& m = *flat->rawPointsPtr();
++    REQUIRE(m.rows == 11);
++    REQUIRE(m.cols == 13);
++    for (int r = 0; r < m.rows; ++r) {
++        CHECK(m(r, 0)[0] != -1.f);
++        CHECK(m(r, m.cols - 1)[0] != -1.f);
++    }
++    for (int c = 0; c < m.cols; ++c) {
++        CHECK(m(0, c)[0] != -1.f);
++        CHECK(m(m.rows - 1, c)[0] != -1.f);
++    }
++}

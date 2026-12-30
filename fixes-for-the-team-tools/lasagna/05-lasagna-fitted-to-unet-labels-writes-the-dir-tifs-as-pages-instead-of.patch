@@ -1,0 +1,108 @@
+lasagna: fitted_to_unet_labels writes the dir TIFs as pages instead of failing
+
+dir_z/dir_y/dir_x.tif were passed to images.write_tiff as (Z, 2, Y, X). A
+4-D array is read there as pages x rows x cols x channels, so every run (step
+6 of run_batch.sh) stopped with "TiffWriter needs ... up to 4 channels" after
+cos.tif and grad_mag.tif. The stacks are now written as 2*Z pages, z-major,
+the page layout the multi-page TIF had before.
+
+diff --git a/lasagna/fitted_to_unet_labels.py b/lasagna/fitted_to_unet_labels.py
+index ef11307f1..c6a93c146 100644
+--- a/lasagna/fitted_to_unet_labels.py
++++ b/lasagna/fitted_to_unet_labels.py
+@@ -3,10 +3,11 @@
+ Produces multi-layer TIF files for each target channel at step resolution:
+   cos.tif       (Z, Y, X) float32  — cosine-encoded winding position
+   grad_mag.tif  (Z, Y, X) float32  — sheet density
+-  dir_z.tif     (Z, 2, Y, X) float32  — direction encoding in XY plane
+-  dir_y.tif     (Z, 2, Y, X) float32  — direction encoding in XZ plane
+-  dir_x.tif     (Z, 2, Y, X) float32  — direction encoding in YZ plane
++  dir_z.tif     (Z*2, Y, X) float32  — direction encoding in XY plane
++  dir_y.tif     (Z*2, Y, X) float32  — direction encoding in XZ plane
++  dir_x.tif     (Z*2, Y, X) float32  — direction encoding in YZ plane
+   validity.tif  (Z, Y, X) float32  — binary validity mask
++The dir TIFs hold two pages per Z slice: page 2z is dir0, page 2z+1 is dir1.
+ 
+ Usage:
+   python fitted_to_unet_labels.py \\
+@@ -76,21 +77,11 @@ def convert(input_path: str, output_dir: str) -> None:
+     images.write_tiff(str(out / "grad_mag.tif"), grad_mag_label, compression="lzw")
+     print(f"[fitted_to_unet_labels] wrote grad_mag.tif {grad_mag_label.shape}", flush=True)
+ 
+-    # Dir TIFs: (2, Z, Y, X) -> (Z, 2, Y, X) for multi-page TIF
+-    dir_z = np.stack([dir0_z, dir1_z], axis=0)  # (2, Z, Y, X)
+-    dir_z_tif = dir_z.transpose(1, 0, 2, 3)     # (Z, 2, Y, X)
+-    images.write_tiff(str(out / "dir_z.tif"), dir_z_tif, compression="lzw")
+-    print(f"[fitted_to_unet_labels] wrote dir_z.tif {dir_z_tif.shape}", flush=True)
+-
+-    dir_y = np.stack([dir0_y, dir1_y], axis=0)
+-    dir_y_tif = dir_y.transpose(1, 0, 2, 3)
+-    images.write_tiff(str(out / "dir_y.tif"), dir_y_tif, compression="lzw")
+-    print(f"[fitted_to_unet_labels] wrote dir_y.tif {dir_y_tif.shape}", flush=True)
+-
+-    dir_x = np.stack([dir0_x, dir1_x], axis=0)
+-    dir_x_tif = dir_x.transpose(1, 0, 2, 3)
+-    images.write_tiff(str(out / "dir_x.tif"), dir_x_tif, compression="lzw")
+-    print(f"[fitted_to_unet_labels] wrote dir_x.tif {dir_x_tif.shape}", flush=True)
++    # Dir TIFs: per Z slice the two encodings, as 2*Z pages (z-major: dir0, dir1, dir0, ...).
++    for name, (d0, d1) in (("dir_z", (dir0_z, dir1_z)), ("dir_y", (dir0_y, dir1_y)), ("dir_x", (dir0_x, dir1_x))):
++        pages = np.stack([d0, d1], axis=1).reshape(2 * Z, Y, X)  # (Z, 2, Y, X) -> (2Z, Y, X)
++        images.write_tiff(str(out / f"{name}.tif"), pages, compression="lzw", pages=True)
++        print(f"[fitted_to_unet_labels] wrote {name}.tif {(Z, 2, Y, X)} as {pages.shape[0]} pages", flush=True)
+ 
+     images.write_tiff(str(out / "validity.tif"), validity.astype(np.float32), compression="lzw")
+     print(f"[fitted_to_unet_labels] wrote validity.tif {validity.shape}", flush=True)
+diff --git a/lasagna/tests/test_fitted_to_unet_labels.py b/lasagna/tests/test_fitted_to_unet_labels.py
+new file mode 100644
+index 000000000..c58c5967d
+--- /dev/null
++++ b/lasagna/tests/test_fitted_to_unet_labels.py
+@@ -0,0 +1,48 @@
++"""fitted_to_unet_labels writes every label TIF, including the per-plane direction stacks."""
++from __future__ import annotations
++
++import os
++import sys
++
++import numpy as np
++from vc_reader import images
++from vc_reader.reader import create_group
++
++ROOT = os.path.dirname(os.path.dirname(__file__))
++if ROOT not in sys.path:
++	sys.path.insert(0, ROOT)
++
++import fitted_to_unet_labels as labels
++
++
++def _write(group, name: str, data: np.ndarray) -> None:
++	arr = group.create_array(name, shape=data.shape, chunks=data.shape, dtype=data.dtype)
++	arr[...] = data
++
++
++def test_convert_writes_direction_stacks_as_z_major_pages(tmp_path) -> None:
++	z, y, x = 3, 5, 7
++	rng = np.random.default_rng(0)
++	normal = rng.normal(size=(3, z, y, x)).astype(np.float32)
++	normal /= np.linalg.norm(normal, axis=0, keepdims=True)
++	g = create_group(tmp_path / "fitted.zarr")
++	_write(g, "normal", normal)
++	_write(g, "winding", rng.uniform(0, 4, size=(z, y, x)).astype(np.float32))
++	_write(g, "validity", np.ones((z, y, x), np.float32))
++	_write(g, "density", rng.uniform(0, 1, size=(z, y, x)).astype(np.float32))
++
++	labels.convert(str(tmp_path / "fitted.zarr"), str(tmp_path / "out"))
++
++	for name in ("cos", "grad_mag", "validity"):
++		assert images.read(tmp_path / "out" / f"{name}.tif").shape == (z, y, x)
++	pairs = {
++		"dir_z": (normal[0], normal[1]),
++		"dir_y": (normal[0], normal[2]),
++		"dir_x": (normal[1], normal[2]),
++	}
++	for name, (ga, gb) in pairs.items():
++		pages = images.read(tmp_path / "out" / f"{name}.tif")
++		assert pages.shape == (2 * z, y, x)
++		d0, d1 = labels._encode_dir(ga, gb)
++		np.testing.assert_array_equal(pages.reshape(z, 2, y, x)[:, 0], d0)
++		np.testing.assert_array_equal(pages.reshape(z, 2, y, x)[:, 1], d1)

@@ -1,0 +1,3833 @@
+spiral-fitting: Metal kernels for the fit on an Apple graphics chip
+
+The same change as pull request 2646, as one patch.
+
+diff --git a/spiral-fitting/README.md b/spiral-fitting/README.md
+index cf9026e0c..72a892d03 100644
+--- a/spiral-fitting/README.md
++++ b/spiral-fitting/README.md
+@@ -157,8 +157,42 @@ See [NVIDIA's DGX Spark memory guidance](https://docs.nvidia.com/dgx/dgx-spark/k
+ Fits run on CUDA whenever it is available. Without it they run on Apple's MPS
+ backend, and without that on the CPU; `FIT_SPIRAL_DEVICE=cuda|mps|cpu` (or `cuda:1`)
+ picks one explicitly (`devices.py`). A distributed (torchrun) fit needs CUDA or
+-the CPU: torch.distributed has no MPS backend. The Triton kernels are CUDA only, so MPS and the
+-CPU use the PyTorch paths, and the CUDA startup check is skipped.
++the CPU: torch.distributed has no MPS backend. The Triton kernels are CUDA only, and the CUDA
++startup check is skipped elsewhere. On MPS, Metal versions of two of them run instead: the gap
++expander's (`gap_metal.py`) and the Cartesian field's direct low-resolution flow integration
++(`flow_metal.py`). The other flow-field types, and the CPU, use the PyTorch paths;
++`FIT_SPIRAL_METAL=0` turns the Metal kernels off. `tests/test_gap_fused.py` and
++`tests/test_flow_direct_fused.py` check the fused kernels of whichever backend the machine has
++against the eager paths.
++
++The Cartesian field integrates one of two interpolants, which place slightly different surfaces
++for the same parameters. `model_flow_field_direct_lr` (on by default) samples its coarse lattice
++directly at each point. Only the fused kernels do that, so elsewhere, and on any device for a
++lattice with a single cell along an axis (a 100-slice window with `model_flow_bounds_z_margin` 0
++has one coarse z cell), a fresh fit integrates the upsampled field. A new MPS fit therefore samples
++directly, as a CUDA fit does, where it used to integrate the upsampled field;
++`FIT_SPIRAL_DIRECT_LR=0` keeps the upsampled field. A checkpoint records the interpolant its fit
++integrated (`flow_field_interpolant`), and a resume, an in-session load, a model-stage rebuild,
++`flatten_spiral_checkpoint.py`, `find_inconsistent_windings.py` and the winding-volume inference
++(`vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py`) keep it on any
++device: on a fused kernel where one takes the lattices, eagerly otherwise. A checkpoint written
++before that record keeps what it was fitted with: the upsampled field if it was written on MPS (it
++carries `torch_mps_rng_state`) or without CUDA, direct sampling if it came from a CUDA machine (a
++fit there that ran the upsampled field, with `FIT_SPIRAL_DEVICE=cpu`, `FIT_SPIRAL_DIRECT_LR=0`,
++`FIT_SPIRAL_TRITON=0` or no Triton, needs `FIT_SPIRAL_DIRECT_LR=0` to keep it). The interpolant
++changes only when asked, and the change is logged: `FIT_SPIRAL_DIRECT_LR=0` or `1` sets it for
++fresh fits and checkpoints alike, and a resume or model-stage rebuild that sets
++`model_flow_field_direct_lr` otherwise than its checkpoint (in `FIT_SPIRAL_CONFIG_OVERRIDES` for a
++headless resume) lets the configuration decide, as before checkpoints recorded it (logged as a
++warning). An in-session load leaves `model_flow_field_direct_lr` to the loaded checkpoint: the
++service drops the session's value from the request it would rebuild from and reports the
++checkpoint's in `applied_config`, and VC3D drops it from the session configuration, so a later
++Rebuild Fit keeps the checkpoint's interpolant. `FIT_SPIRAL_DIRECT_LR=1` is refused for a fresh fit
++on a device without a fused kernel; on lattices its kernel does not take (a single-cell axis) it
++integrates direct sampling eagerly, slower but the same interpolant the kernels sample. The
++model-state digest that checkpoints, previews and commits carry names the interpolant, so a surface
++is never matched to a preview or commit of the other one; a Cartesian surface written before has
++another digest, and its preview is flattened and committed again once.
+ 
+ MPS has no float64. Device tensors that are float64 on CUDA take their dtype
+ from `devices.float_hi()`, which is float32 on MPS;
+@@ -1235,7 +1269,8 @@ previous successfully published preview.
+ 
+ Every checkpoint and every raw preview export carry a content digest of the
+ model state that placed the surface (`model_state_sha256`: live parameters,
+-frozen constraint-bake epochs and run window). The service records each
++frozen constraint-bake epochs, run window and the Cartesian flow field's
++interpolant). The service records each
+ published preview under that digest in
+ `<output>/.spiral-published/preview-index.json`. When the fitter reports that
+ its resident model equals a checkpoint - after a save, an in-session load or a
+diff --git a/spiral-fitting/bench_metal_kernels.py b/spiral-fitting/bench_metal_kernels.py
+new file mode 100755
+index 000000000..f6e5df1ee
+--- /dev/null
++++ b/spiral-fitting/bench_metal_kernels.py
+@@ -0,0 +1,190 @@
++#!/usr/bin/env python3
++"""MPS benchmark of the fused Metal kernels against the eager paths they replace.
++
++Modelled on villa's spiral-fitting/bench_cylindrical_rk4.py (fresh process per
++variant, the same setup/forward/backward/handoff phases), on Apple's MPS:
++
++  flow-eager   CartesianFlowField(direct_lr=True) with FIT_SPIRAL_METAL=0: the
++               MPS fallback (upsampled LR field + eager RK4 per slab)
++  flow-metal   the same field with the Metal direct-LR kernels
++  gap-eager    GapExpandingTransform _call + _inverse, eager
++  gap-metal    the same with the Metal gap kernels
++
++Each worker sets the FIT_SPIRAL_METAL its variant names and clears an
++inherited FIT_SPIRAL_DIRECT_LR (which would otherwise turn flow-metal into an
++eager run, or make flow-eager refuse to run), then checks that the dispatch
++picks the labelled path and reports it as "path" (metal or eager).
++
++Run from spiral-fitting/ on a Mac (exact numbers need an otherwise idle GPU):
++  .venv/bin/python bench_metal_kernels.py
++  .venv/bin/python bench_metal_kernels.py --variants flow-eager flow-metal --points 1000000 --repetitions 1
++"""
++import argparse
++import json
++import math
++import os
++import statistics
++import subprocess
++import sys
++import time
++
++VARIANTS = ('flow-eager', 'flow-metal', 'gap-eager', 'gap-metal')
++
++
++def _arguments():
++    p = argparse.ArgumentParser()
++    p.add_argument('--worker', action='store_true')
++    p.add_argument('--variant', choices=VARIANTS)
++    p.add_argument('--variants', nargs='+', choices=VARIANTS, default=list(VARIANTS))
++    p.add_argument('--resolution', nargs=3, type=int, default=(64, 384, 384))
++    p.add_argument('--scale-factor', type=int, default=6)
++    p.add_argument('--points', type=int, default=200_000)
++    p.add_argument('--steps', type=int, default=3)
++    p.add_argument('--windings', type=int, default=130)
++    p.add_argument('--warmups', type=int, default=5)
++    p.add_argument('--iterations', type=int, default=30)
++    p.add_argument('--repetitions', type=int, default=2)
++    return p.parse_args()
++
++
++def _summary(values):
++    ordered = sorted(values)
++    pct = lambda q: ordered[round(q * (len(ordered) - 1))]
++    return {'mean_ms': statistics.fmean(values), 'p50_ms': pct(0.5), 'p95_ms': pct(0.95)}
++
++
++def _worker(args):
++    os.environ['AGENTS_AGENT_MODE'] = '1'
++    # The variant alone decides the path.
++    os.environ['FIT_SPIRAL_METAL'] = '1' if args.variant.endswith('metal') else '0'
++    os.environ.pop('FIT_SPIRAL_DIRECT_LR', None)
++    wanted = 'metal' if args.variant.endswith('metal') else 'eager'
++    import torch
++    sync = torch.mps.synchronize
++    torch.manual_seed(1701)
++    dev = torch.device('mps')
++    gen = torch.Generator(device='cpu').manual_seed(314159)
++
++    if args.variant.startswith('flow'):
++        from flow_fields import CartesianFlowField
++        flow = CartesianFlowField(tuple(args.resolution), args.scale_factor,
++                                  direct_lr=True).to(dev)
++        with torch.no_grad():
++            flow.flows[0].uniform_(-2.0e-4, 2.0e-4)
++            flow.flows[1].uniform_(-5.0e-5, 5.0e-5)
++        import flow_metal
++        interpolant, backend = flow._resolve_interpolant(log=False)
++        path = 'metal' if backend is flow_metal else 'eager'
++        if path == 'eager' and interpolant != 'upsampled':
++            path = f'eager {interpolant}'
++        z = torch.rand(args.points, generator=gen)
++        theta = torch.rand(args.points, generator=gen) * (2 * math.pi)
++        radius = torch.sqrt(torch.rand(args.points, generator=gen))
++        points = torch.stack([z, 0.5 + 0.5 * radius * torch.sin(theta),
++                              0.5 + 0.5 * radius * torch.cos(theta)], -1).to(dev)
++        points.requires_grad_(True)
++        upstream = torch.full_like(points, 0.03125)
++        h = 1.0 / args.steps
++
++        def iteration():
++            t = [time.perf_counter()]
++            flow.zero_grad(set_to_none=True)
++            points.grad = None
++            integrate = flow.get_integrator()
++            sync(); t.append(time.perf_counter())
++            out = integrate(points, h, args.steps)
++            sync(); t.append(time.perf_counter())
++            out.backward(upstream)
++            sync(); t.append(time.perf_counter())
++            flow.apply_accumulated_field_grad()
++            sync(); t.append(time.perf_counter())
++            return t
++        phases = ('setup', 'forward', 'backward', 'handoff')
++        shape = {'resolution': list(args.resolution), 'scale_factor': args.scale_factor,
++                 'steps': args.steps}
++    else:
++        from transforms import GapExpanderParams, GapExpandingTransform
++        dr_nominal, zmax = 16.0, float(args.resolution[0] * 16)
++        params = GapExpanderParams(resolution=24, min_z=0.0, max_z=zmax,
++                                   num_windings=args.windings,
++                                   dr_per_winding=dr_nominal).to(dev)
++        with torch.no_grad():
++            params.logits.copy_(torch.randn(params.logits.shape, generator=gen) * 0.01)
++        dr = torch.tensor(dr_nominal, device=dev, requires_grad=True)
++        theta = torch.rand(args.points, generator=gen) * (2 * math.pi)
++        wind = torch.rand(args.points, generator=gen) * (args.windings - 4) + 1
++        radius = (wind + theta / (2 * math.pi)) * dr_nominal
++        z = torch.rand(args.points, generator=gen) * zmax
++        points = torch.stack([z, radius * torch.sin(theta), radius * torch.cos(theta)], -1).to(dev)
++        weights = torch.randn(points.shape, generator=gen).to(dev)
++        import gap_metal
++        probe = GapExpandingTransform(params, dr, 0.0, zmax, gap_expander_lr_scale=0.3,
++                                      min_gap=1.0, softplus_bias=4.0)
++        path = 'metal' if probe._fused_gap(points, dr) is gap_metal else 'eager'
++
++        def iteration():
++            t = [time.perf_counter()]
++            params.zero_grad(set_to_none=True)
++            dr.grad = None
++            tr = GapExpandingTransform(params, dr, 0.0, zmax, gap_expander_lr_scale=0.3,
++                                       min_gap=1.0, softplus_bias=4.0)
++            x = points.detach().requires_grad_(True)
++            sync(); t.append(time.perf_counter())
++            loss = (tr._call(x) * weights).sum() + (tr._inverse(x) * weights).sum()
++            sync(); t.append(time.perf_counter())
++            loss.backward()
++            sync(); t.append(time.perf_counter())
++            return t
++        phases = ('setup', 'forward', 'backward')
++        shape = {'windings': args.windings, 'lattice': list(params.logits.shape)}
++
++    if path != wanted:
++        raise SystemExit(f'{args.variant} would time the {path} path, not the {wanted} one '
++                         f'(FIT_SPIRAL_METAL={os.environ["FIT_SPIRAL_METAL"]}, device {dev})')
++    for _ in range(args.warmups):
++        iteration()
++    samples = []
++    for _ in range(args.iterations):
++        t = iteration()
++        samples.append({ph: (t[i + 1] - t[i]) * 1e3 for i, ph in enumerate(phases)}
++                       | {'total': (t[-1] - t[0]) * 1e3})
++    result = {
++        'status': 'ok', 'variant': args.variant, 'path': path, 'points': args.points, **shape,
++        'iterations': args.iterations, 'torch': torch.__version__,
++        'driver_allocated_gib': torch.mps.driver_allocated_memory() / 2**30,
++        'phases': {ph: _summary([s[ph] for s in samples]) for ph in (*phases, 'total')},
++    }
++    print(json.dumps(result, sort_keys=True))
++    return 0
++
++
++def _controller(args):
++    inherited = sorted(k for k in ('FIT_SPIRAL_METAL', 'FIT_SPIRAL_DIRECT_LR') if k in os.environ)
++    if inherited:
++        print(f'note: ignoring {", ".join(inherited)} from the environment; each variant sets its own',
++              flush=True)
++    results = []
++    for rep in range(args.repetitions):
++        for variant in args.variants:   # interleaved arms
++            cmd = [sys.executable, os.path.abspath(__file__), '--worker', '--variant', variant,
++                   '--resolution', *map(str, args.resolution), '--scale-factor', str(args.scale_factor),
++                   '--points', str(args.points), '--steps', str(args.steps),
++                   '--windings', str(args.windings), '--warmups', str(args.warmups),
++                   '--iterations', str(args.iterations)]
++            done = subprocess.run(cmd, text=True, capture_output=True)
++            lines = done.stdout.strip().splitlines()
++            if not lines:
++                raise RuntimeError(done.stderr[-3000:])
++            r = json.loads(lines[-1])
++            r['repetition'] = rep
++            results.append(r)
++            print(f"{variant:11s} rep{rep} ({r['path']}): total p50 {r['phases']['total']['p50_ms']:9.2f} ms "
++                  f"(fwd {r['phases']['forward']['p50_ms']:.2f}, bwd {r['phases']['backward']['p50_ms']:.2f}) "
++                  f"driver {r['driver_allocated_gib']:.2f} GiB", flush=True)
++    print(json.dumps({'results': results}, indent=1, sort_keys=True))
++    return 0
++
++
++if __name__ == '__main__':
++    a = _arguments()
++    raise SystemExit(_worker(a) if a.worker else _controller(a))
+diff --git a/spiral-fitting/checkpoint_io.py b/spiral-fitting/checkpoint_io.py
+index 0c851d8fc..a59eb0217 100644
+--- a/spiral-fitting/checkpoint_io.py
++++ b/spiral-fitting/checkpoint_io.py
+@@ -44,7 +44,7 @@ def _feed_state_dict(digest, prefix, state_dict):
+ 
+ 
+ def model_state_sha256(state_dict, frozen_epochs=(), z_begin=None,
+-                       z_end=None):
++                       z_end=None, flow_interpolant=None):
+     """Content digest of everything that places the fitted surface.
+ 
+     The live parameters alone do not determine the surface a fit publishes:
+@@ -53,12 +53,27 @@ def model_state_sha256(state_dict, frozen_epochs=(), z_begin=None,
+     preview export that agree on this digest were produced from the same
+     surface, which is what lets a service re-show the preview it already
+     flattened for a checkpoint instead of flattening it again.
++
++    ``flow_interpolant`` is the Cartesian flow field's interpolant
++    (SpiralAndTransform.flow_interpolant): the same parameters place another
++    surface under the upsampled field than under direct low-resolution
++    sampling. Either one is fed. Before it was recorded, the digest of the
++    same parameters was the same for both (CUDA stamped it on directly
++    sampled surfaces, MPS and the CPU on upsampled ones), so no Cartesian
++    digest equals an unrecorded one: a surface is never matched to a preview,
++    commit or checkpoint digest of the other interpolant, at the cost of one
++    re-flatten and re-commit per older surface. The other field types have a
++    single interpolant (None) and keep the digests they always had.
+     """
+     import hashlib
+     import json
+ 
+     digest = hashlib.sha256()
+     digest.update(f"z_window|{z_begin!r}|{z_end!r}\n".encode("utf-8"))
++    if flow_interpolant is not None:
++        if flow_interpolant not in ("direct_lr", "upsampled"):
++            raise ValueError(f"unknown flow interpolant {flow_interpolant!r}")
++        digest.update(f"flow_interpolant|{flow_interpolant}\n".encode("utf-8"))
+     _feed_state_dict(digest, "live/", state_dict)
+     for index, snapshot in enumerate(frozen_epochs or ()):
+         prefix = f"frozen/{index}/"
+@@ -72,3 +87,50 @@ def model_state_sha256(state_dict, frozen_epochs=(), z_begin=None,
+             (prefix + json.dumps(scalars, sort_keys=True, default=repr)
+              + "\n").encode("utf-8"))
+     return digest.hexdigest()
++
++
++# The checkpoint entry naming the flow field's interpolant (see
++# checkpoint_flow_interpolant).
++FLOW_INTERPOLANT_KEY = "flow_field_interpolant"
++
++
++def checkpoint_flow_interpolant(checkpoint):
++    """``(interpolant, note)``: the interpolant the checkpoint's flow field
++    was fitted with, which every reconstruction must keep.
++
++    Checkpoints record it (FLOW_INTERPOLANT_KEY) since the Metal kernels.
++    For an older one it is what main integrated where the checkpoint was
++    written, read from its RNG states: model_flow_field_direct_lr sampled the
++    coarse lattice directly only in CUDA's Triton kernel, and fell back to the
++    upsampled field on MPS (a checkpoint with ``torch_mps_rng_state``) and on
++    the CPU (one written without CUDA RNG states). ``note`` explains such an
++    inference, and is None otherwise. ``interpolant`` is None for the field
++    types that have a single interpolant.
++    """
++    config = checkpoint.get("cfg") or {}
++    field_type = config.get("model_flow_field_type",
++                            config.get("flow_field_type", "cartesian"))
++    if field_type != "cartesian":
++        return None, None
++    recorded = checkpoint.get(FLOW_INTERPOLANT_KEY)
++    if recorded is not None:
++        if recorded not in ("direct_lr", "upsampled"):
++            raise ValueError(
++                f"checkpoint records an unknown flow interpolant {recorded!r}")
++        return recorded, None
++    if not config.get("model_flow_field_direct_lr", False):
++        return "upsampled", None
++    if checkpoint.get("torch_mps_rng_state") is not None:
++        return "upsampled", (
++            "written on MPS before the Metal kernels, where "
++            "model_flow_field_direct_lr fell back to the upsampled field")
++    if not checkpoint.get("torch_cuda_rng_states"):
++        return "upsampled", (
++            "written without CUDA, where model_flow_field_direct_lr fell back "
++            "to the upsampled field")
++    return "direct_lr", (
++        "inferred, not recorded: written on a CUDA machine, where the Triton "
++        "kernel sampled the coarse lattice directly; a fit there that ran "
++        "without it (FIT_SPIRAL_DEVICE=cpu, FIT_SPIRAL_DIRECT_LR=0, "
++        "FIT_SPIRAL_TRITON=0 or no Triton) integrated the upsampled field: "
++        "set FIT_SPIRAL_DIRECT_LR=0 to keep that")
+diff --git a/spiral-fitting/config.py b/spiral-fitting/config.py
+index c2a95fd6b..54cfe95c1 100644
+--- a/spiral-fitting/config.py
++++ b/spiral-fitting/config.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import json
+ import math
++from collections.abc import Mapping
+ from pathlib import Path
+ 
+ 
+@@ -191,6 +192,26 @@ CHECKPOINT_MODEL_SHAPE_KEYS = (
+ )
+ 
+ 
++# Configuration keys that a checkpoint loaded into a resident fit decides from
++# then on, whatever the session's own value: the fit keeps integrating the
++# flow interpolant the checkpoint was fitted with
++# (FitContext._keep_checkpoint_interpolant). At an in-place load the fit
++# therefore takes the checkpoint's values into its own configuration
++# (FitContext.load_checkpoint), so the checkpoints it writes record them; the
++# service drops them from its canonical session request and reports the
++# checkpoint's values in applied_config, so a later rebuild resumes the
++# checkpoint under its own stored values rather than the pre-load session's.
++CHECKPOINT_OWNED_CONFIG_KEYS = ("model_flow_field_direct_lr",)
++
++
++def checkpoint_owned_config(checkpoint):
++    """The CHECKPOINT_OWNED_CONFIG_KEYS values ``checkpoint``'s stored cfg
++    records (a checkpoint written before a key existed records nothing)."""
++    cfg = checkpoint.get("cfg") if isinstance(checkpoint, Mapping) else None
++    if not isinstance(cfg, Mapping):
++        return {}
++    return {key: cfg[key] for key in CHECKPOINT_OWNED_CONFIG_KEYS if key in cfg}
++
+ 
+ # Configuration keys whose every consumer is built by
+ # FitContext._build_model_state(). A rebuild that changes only these can keep
+diff --git a/spiral-fitting/descriptions.json b/spiral-fitting/descriptions.json
+index 45b05b5ae..0991230c3 100644
+--- a/spiral-fitting/descriptions.json
++++ b/spiral-fitting/descriptions.json
+@@ -111,7 +111,7 @@
+     "model_flow_field_high_res_lr_ramp_start_step": "Optimisation step (counted from the start of the fit) at which the fine flow-lattice learning-rate multiplier begins moving linearly from its initial to its final value.",
+     "model_flow_field_high_res_lr_ramp_steps": "Length, in optimisation steps, of the linear ramp of the fine flow-lattice learning-rate multiplier from its initial to its final value. 1 switches almost immediately; longer ramps blend fine detail in more gradually.",
+     "model_flow_field_low_res_lr_scale": "Coarse flow learning-rate multiplier relative to the scheduled base rate, independent of the fine flow multiplier. Shared second moments can change update sizes; use the logged increments to assess the scale. 0 freezes coarse values, including weight decay, but moments may still update. Read every step by the fitter; currently classified as a model-rebuild setting by the configuration catalog.",
+-    "model_flow_field_direct_lr": "For cartesian flow fields on the GPU, sample the coarse lattice directly at each point instead of upsampling it to the fine lattice every step. Faster and uses less memory; the interpolated field differs slightly within fine cells that straddle coarse grid planes. Ignored by the other field types.",
++    "model_flow_field_direct_lr": "For cartesian flow fields, sample the coarse lattice directly at each point instead of upsampling it to the fine lattice every step, where a fused kernel runs it (Triton on CUDA, Metal on MPS); elsewhere, and on any device for lattices with a single cell along an axis, a fresh fit integrates the upsampled field (FIT_SPIRAL_DIRECT_LR=1 integrates such lattices directly, eagerly). Faster and uses less memory; the interpolated field differs slightly within fine cells that straddle coarse grid planes. Checkpoints record the interpolant used, and resuming, loading or flattening one keeps it unless a resume or model-stage rebuild sets this otherwise than the checkpoint did, which then decides. Ignored by the other field types.",
+     "model_gap_expander_logit_resolution": "Spacing, in scroll voxels, of the gap expander's control points along z and around each winding (at the nominal winding spacing). The gap expander varies the gap between adjacent windings locally; smaller spacing allows more local gap variation but adds parameters. Shapes the model, so checkpoints with a different value cannot be loaded.",
+     "model_gap_expander_num_windings": "Legacy/fallback physical winding-count estimate used by exporters; it does not allocate the gap lattice.",
+     "model_gap_expander_capacity_windings": "Allocated gap-lattice capacity, not a claim about the physical winding count. Must be at least shell_outer_winding_idx + 3.",
+diff --git a/spiral-fitting/find_inconsistent_windings.py b/spiral-fitting/find_inconsistent_windings.py
+index 68a3dc235..ae62bce9d 100644
+--- a/spiral-fitting/find_inconsistent_windings.py
++++ b/spiral-fitting/find_inconsistent_windings.py
+@@ -111,6 +111,7 @@ from scipy.optimize import milp, LinearConstraint, Bounds
+ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ sys.path.insert(0, _SCRIPT_DIR)
+ import fit_spiral as fs
++from checkpoint_io import checkpoint_flow_interpolant
+ from devices import fit_device
+ from sample_spiral import (
+     get_theta_and_radii,
+@@ -309,6 +310,11 @@ def build_transform(checkpoint, cfg, context, model_z_begin, model_z_end):
+     )
+     model.to(device)
+     model.load_state_dict(checkpoint['spiral_and_transform'])
++    # The interpolant the checkpoint was fitted with, as the fitter keeps it.
++    interpolant, note = checkpoint_flow_interpolant(checkpoint)
++    model.pin_flow_interpolant(interpolant)
++    if note:
++        print(f'checkpoint flow field: {interpolant} ({note})')
+     model.eval()
+ 
+     transform = model.get_slice_to_spiral_transform()
+diff --git a/spiral-fitting/fit_spiral.py b/spiral-fitting/fit_spiral.py
+index 225bd3fda..7744f8bca 100644
+--- a/spiral-fitting/fit_spiral.py
++++ b/spiral-fitting/fit_spiral.py
+@@ -41,7 +41,8 @@ from ddp_helpers import (
+     process_context,
+ )
+ from config import (CHECKPOINT_MODEL_SHAPE_KEYS, OBJECT_STORE_PCL_KEYS,
+-                    Config, FitConfig, SHELL_ATLAS_KEYS)
++                    Config, FitConfig, SHELL_ATLAS_KEYS,
++                    checkpoint_owned_config)
+ from checkpoint_migrations import (expand_gap_checkpoint_capacity,
+                                    tolerate_checkpoint_config)
+ from devices import fit_device
+@@ -68,7 +69,8 @@ def _startup_resource_suffix(started_at=None):
+ 
+ from lasagna_data import ensure_fit_sparse_stores, prepare_lasagna_volume
+ from lasagna_source import load_lasagna_source
+-from checkpoint_io import load_checkpoint_cpu, model_state_sha256
++from checkpoint_io import (FLOW_INTERPOLANT_KEY, checkpoint_flow_interpolant,
++                           load_checkpoint_cpu, model_state_sha256)
+ from fiber_direction_samples import load_fiber_direction_samples
+ from spiral_sampling import load_spiral_sampling
+ from geom_utils import bilinear_atlas_lookup, grid_sample_border, interp1d
+@@ -2409,6 +2411,12 @@ class FitContext:
+             spiral_outward_sense=self.spiral_outward_sense,
+         )
+         self.spiral_and_transform.to(self.device)
++        if resume_checkpoint is not None:
++            # A resumed fit integrates the interpolant it was fitted with,
++            # whatever this device's kernels, from its first transform on;
++            # apply_checkpoint below logs it.
++            self._keep_checkpoint_interpolant(
++                resume_checkpoint, config_decides=True, quiet=True)
+ 
+         # ==========================================================================
+         # Outer-shell setup
+@@ -2490,7 +2498,7 @@ class FitContext:
+                 detail=os.path.basename(resume_path))
+             # Phase 2: apply. The LR realignment for a resident session is the
+             # unconditional one below, so it is not requested twice here.
+-            self.apply_checkpoint(resume_checkpoint)
++            self.apply_checkpoint(resume_checkpoint, config_decides=True)
+             # load_state_dict has moved the model and optimiser state to their
+             # destination tensors.  Release the CPU-side archive mappings before
+             # entering the resident training loop.
+@@ -2683,12 +2691,62 @@ class FitContext:
+         return model_state_sha256(
+             self.spiral_and_transform.state_dict(),
+             getattr(self, 'frozen_epochs', None) or (),
+-            getattr(self, 'z_begin', None), getattr(self, 'z_end', None))
++            getattr(self, 'z_begin', None), getattr(self, 'z_end', None),
++            flow_interpolant=self._flow_interpolant())
++
++    def _flow_interpolant(self):
++        # The interpolant the resident flow field integrates (None for field
++        # types with only one).
++        interpolant = getattr(self.spiral_and_transform, 'flow_interpolant', None)
++        return None if interpolant is None else interpolant()
++
++    def _keep_checkpoint_interpolant(self, checkpoint, config_decides=False,
++                                     quiet=False):
++        """Integrate the flow interpolant ``checkpoint`` was fitted with
++        (checkpoint_io.checkpoint_flow_interpolant) from now on, and say so
++        when an older checkpoint's interpolant had to be inferred.
++
++        ``config_decides``: the caller's model_flow_field_direct_lr is the
++        checkpoint's unless explicitly overridden, so a different value
++        decides the interpolant, and the change is logged.
++        """
++        pin = getattr(self.spiral_and_transform, 'pin_flow_interpolant', None)
++        if pin is None or not isinstance(checkpoint, dict):
++            return
++        try:
++            interpolant, note = checkpoint_flow_interpolant(checkpoint)
++        except ValueError:
++            return   # an unknown recorded interpolant: the preflight refuses it
++        saved = (checkpoint.get('cfg') or {}).get('model_flow_field_direct_lr')
++        live = self.config.get('model_flow_field_direct_lr')
++        changed = (config_decides and interpolant is not None and saved is not None
++                   and live is not None and bool(saved) != bool(live))
++        try:
++            pin(None if changed else interpolant)
++        except ValueError:
++            # Another field type than the checkpoint's: the preflight refuses
++            # it and says why.
++            return
++        message = None
++        if changed:
++            now = self._flow_interpolant()
++            message = (f'WARNING: checkpoint flow field: model_flow_field_direct_lr is '
++                       f'{bool(live)} here and was {bool(saved)} in the checkpoint '
++                       f'({interpolant}); integrating {now}'
++                       + ('; the fitted surface moves' if now != interpolant else ''))
++        elif note:
++            message = f'checkpoint flow field: {interpolant} ({note})'
++        if message is not None and not quiet:
++            print(message, flush=True)
+ 
+     def _checkpoint_payload(self, completed_iterations):
+         return {
+             'schema_version': 2,
+             'model_state_sha256': self.model_state_digest(),
++            # The interpolant the fit integrated, not the one its
++            # configuration asked for (they differ where no fused kernel
++            # runs): reconstructions keep it.
++            FLOW_INTERPOLANT_KEY: self._flow_interpolant(),
+             'completed_iterations': int(completed_iterations),
+             'spiral_and_transform': self.spiral_and_transform.state_dict(),
+             'optimiser': self.optimiser.state_dict(),
+@@ -2818,6 +2876,10 @@ class FitContext:
+         for key in ('spiral_and_transform', 'optimiser', 'cfg'):
+             if checkpoint.get(key) is None:
+                 reasons.append(f'checkpoint has no {key!r} entry')
++        try:
++            checkpoint_flow_interpolant(checkpoint)
++        except ValueError as exc:
++            reasons.append(str(exc))
+ 
+         # --- scroll / input identity --------------------------------------
+         # A fit that reads no Lasagna dataset has no downsampling to compare.
+@@ -3022,7 +3084,7 @@ class FitContext:
+             completed_iterations=(None if completed is None else int(completed)),
+             source=source)
+ 
+-    def apply_checkpoint(self, checkpoint, *, realign_lr=False):
++    def apply_checkpoint(self, checkpoint, *, realign_lr=False, config_decides=False):
+         """Phase 2: move a preflighted checkpoint into the live fit.
+ 
+         Only ever called after :meth:`inspect_checkpoint` accepted this exact
+@@ -3038,7 +3100,7 @@ class FitContext:
+         """
+         completed = int(checkpoint['completed_iterations'])
+         self.start_iteration = completed
+-        self.load_checkpoint(checkpoint)
++        self.load_checkpoint(checkpoint, config_decides=config_decides)
+         self._restore_rng_state(checkpoint)
+         if realign_lr:
+             self._realign_lr_schedule(completed)
+@@ -3064,7 +3126,19 @@ class FitContext:
+                 and self.device.type == 'mps'):
+             torch.mps.set_rng_state(checkpoint['torch_mps_rng_state'])
+ 
+-    def load_checkpoint(self, checkpoint):
++    def load_checkpoint(self, checkpoint, config_decides=False):
++        # The model state places the checkpoint's surface only under the
++        # interpolant it was fitted with.
++        self._keep_checkpoint_interpolant(checkpoint, config_decides)
++        if not config_decides:
++            # Loaded into a resident fit, the checkpoint decides these from
++            # now on, so this fit's configuration takes its stored values
++            # (read before tolerate_checkpoint_config fills a key an older
++            # checkpoint predates). A checkpoint written from here then
++            # records a cfg that agrees with its flow_field_interpolant, as
++            # the runtime's applied_config does. A resume (config_decides)
++            # already resolved them from the checkpoint and its overrides.
++            self.config.update(checkpoint_owned_config(checkpoint))
+         checkpoint, _ = tolerate_checkpoint_config(checkpoint)
+         checkpoint = expand_gap_checkpoint_capacity(
+             checkpoint, self.config['model_gap_expander_capacity_windings'])
+@@ -4461,6 +4535,15 @@ if __name__ == '__main__':
+         # default; FIT_SPIRAL_CONFIG_OVERRIDES still wins over it.
+         config.update(scroll_spec_config_defaults(scroll_spec, config))
+         config.update(overrides)
++        resume_path = os.environ.get('FIT_SPIRAL_RESUME_PATH')
++        if resume_path and 'model_flow_field_direct_lr' not in overrides:
++            # Only an override changes the interpolant a resume was fitted with.
++            checkpoint = load_checkpoint_cpu(resume_path)
++            saved_config = checkpoint.get('cfg') if isinstance(checkpoint, dict) else None
++            saved = (saved_config or {}).get('model_flow_field_direct_lr')
++            del checkpoint
++            if saved is not None:
++                config['model_flow_field_direct_lr'] = saved
+         config['object_store_location'] = cli_args.object_store
+         config['object_store_author'] = cli_args.object_store_author
+         config['object_store_link_timeout_s'] = cli_args.object_store_link_timeout
+@@ -4534,7 +4617,7 @@ if __name__ == '__main__':
+             scroll=scroll_spec,
+             paths=input_paths,
+             progress=cli_progress,
+-            resume_path=os.environ.get('FIT_SPIRAL_RESUME_PATH'),
++            resume_path=resume_path,
+             out_base_dir=os.environ.get('FIT_SPIRAL_OUT_DIR'),
+             run_dir=os.environ.get('FIT_SPIRAL_RUN_DIR'),
+             run_tag=os.environ.get('FIT_SPIRAL_RUN_TAG'),
+diff --git a/spiral-fitting/flatten_spiral_checkpoint.py b/spiral-fitting/flatten_spiral_checkpoint.py
+index 3abe6e48e..134a990ef 100755
+--- a/spiral-fitting/flatten_spiral_checkpoint.py
++++ b/spiral-fitting/flatten_spiral_checkpoint.py
+@@ -33,7 +33,7 @@ from urllib.parse import quote
+ import numpy as np
+ import torch
+ 
+-from checkpoint_io import load_checkpoint_cpu
++from checkpoint_io import checkpoint_flow_interpolant, load_checkpoint_cpu
+ from sample_spiral import get_spiral_yxs
+ from tifxyz import save_combined_tifxyz
+ from devices import fit_device
+@@ -172,6 +172,12 @@ def _build_model(
+             checkpoint.get("spiral_outward_sense") or "CW"),
+     ).to(device)
+     model.load_state_dict(state)
++    # The surface the fit placed: its parameters under the interpolant it
++    # integrated, whatever this device's kernels.
++    interpolant, note = checkpoint_flow_interpolant(checkpoint)
++    model.pin_flow_interpolant(interpolant)
++    if note:
++        print(f"checkpoint flow field: {interpolant} ({note})", flush=True)
+     model.eval()
+     return model
+ 
+diff --git a/spiral-fitting/flow_fields.py b/spiral-fitting/flow_fields.py
+index c22d35d9b..dd7ee5f89 100644
+--- a/spiral-fitting/flow_fields.py
++++ b/spiral-fitting/flow_fields.py
+@@ -7,6 +7,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ 
+ import flow_grad_smoothing
++import flow_metal
+ import flow_triton
+ from geom_utils import grid_sample_border
+ 
+@@ -428,6 +429,161 @@ def _slab_order(num_stages, reverse):
+     return range(num_stages - 1, -1, -1) if reverse else range(num_stages)
+ 
+ 
++# The two interpolants a CartesianFlowField integrates: its coarse lattice
++# sampled directly at each point (the fused kernels' direct-LR path), or
++# upsampled to the fine lattice first. They agree on fine lattice nodes and
++# differ inside fine cells that straddle a coarse grid plane, so the same
++# parameters place slightly different surfaces.
++FLOW_INTERPOLANTS = ('direct_lr', 'upsampled')
++
++# Points per chunk of the eager direct integrator: bounds the autograd graph
++# its backward rebuilds.
++_EAGER_DIRECT_CHUNK = 1 << 16
++
++
++def _direct_trilinear(field, points, geom):
++    """One slab's lattice ``[3, Z, Y, X]`` sampled at ``points`` ``[n, 3]``
++    (normalised zyx) as the fused direct-LR kernels sample it: trilinear at
++    the lattice coordinates ``points * a + b`` (flow_triton._field_geoms),
++    clamped to the lattice, with the lower corner clamped to size - 2 (to 0 on
++    a single-cell axis) and the kernels' weight and summation order."""
++    corners = []
++    for axis in range(3):
++        size = int(field.shape[1 + axis])
++        # A NaN coordinate samples index 0, as the kernels' clamp flushes it.
++        coord = torch.nan_to_num(
++            points[:, axis] * geom[2 * axis] + geom[2 * axis + 1], nan=0.0)
++        coord = coord.clamp(0.0, float(size - 1))
++        low = coord.detach().floor().clamp(0, max(size - 2, 0))
++        frac = coord - low
++        low = low.to(torch.int64)
++        high = (low + 1).clamp(max=size - 1)
++        corners.append(((low, 1.0 - frac), (high, frac)))
++    out = None
++    for iz, wz in corners[0]:
++        for iy, wy in corners[1]:
++            for ix, wx in corners[2]:
++                term = field[:, iz, iy, ix].T * ((wx * wy) * wz)[:, None]
++                out = term if out is None else out + term
++    return out
++
++
++def _direct_rk4(y, low, high, lo_scale, hi_scale, h, n_steps, reverse):
++    # Every slab's RK4 walk (slabs in reverse order with `reverse`) over both
++    # lattices sampled directly, with the fused kernels' stage arithmetic.
++    geom = flow_triton._field_geoms(low, high)
++    slabs = range(low.shape[0] - 1, -1, -1) if reverse else range(low.shape[0])
++    for slab in slabs:
++        lo, hi = low[slab], high[slab]
++
++        def velocity(p, lo=lo, hi=hi):
++            return (_direct_trilinear(lo, p, geom[:6]) * lo_scale
++                    + _direct_trilinear(hi, p, geom[6:]) * hi_scale)
++
++        for _ in range(n_steps):
++            k1 = velocity(y)
++            k2 = velocity(y + (h / 2) * k1)
++            k3 = velocity(y + (h / 2) * k2)
++            k4 = velocity(y + h * k3)
++            y = y + (h / 6) * (((k1 + 2.0 * k2) + 2.0 * k3) + k4)
++    return y
++
++
++def _direct_rk4_no_grad(y0, low, high, lo_scale, hi_scale, h, n_steps, reverse):
++    with torch.no_grad():
++        chunks = [
++            _direct_rk4(y0[start:start + _EAGER_DIRECT_CHUNK], low, high,
++                        lo_scale, hi_scale, h, n_steps, reverse)
++            for start in range(0, max(y0.shape[0], 1), _EAGER_DIRECT_CHUNK)]
++        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
++
++
++class _EagerRK4DirectIntegrate(torch.autograd.Function):
++    # rk4_direct_integrate's contract (flow_triton, flow_metal) in eager
++    # PyTorch. The forward keeps only the start points; the backward
++    # re-integrates them chunk by chunk under autograd, returns the point
++    # gradients and adds the field gradients, unscaled like the kernels', to
++    # the caller's accumulators.
++
++    @staticmethod
++    def forward(ctx, y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h,
++                n_steps, reverse):
++        ctx.set_materialize_grads(False)
++        ctx.save_for_backward(y0, low, high)
++        ctx.args = (float(lo_scale), float(hi_scale), acc_lo, acc_hi,
++                    float(h), int(n_steps), bool(reverse))
++        return _direct_rk4_no_grad(y0, low, high, lo_scale, hi_scale, h,
++                                   n_steps, reverse)
++
++    @staticmethod
++    def backward(ctx, grad_y):
++        if grad_y is None:
++            return (None,) * 10
++        y0, low, high = ctx.saved_tensors
++        lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps, reverse = ctx.args
++        fields = acc_lo is not None
++        grad_points = torch.empty_like(y0)
++        with torch.enable_grad():
++            # The value scales are folded into the sampled lattices, so the
++            # lattice gradients come out unscaled (trilinear sampling is
++            # linear in the lattice values).
++            lo = (low.detach() * lo_scale).requires_grad_(fields)
++            hi = (high.detach() * hi_scale).requires_grad_(fields)
++            for start in range(0, y0.shape[0], _EAGER_DIRECT_CHUNK):
++                stop = min(start + _EAGER_DIRECT_CHUNK, y0.shape[0])
++                y = y0[start:stop].detach().requires_grad_(True)
++                out = _direct_rk4(y, lo, hi, 1.0, 1.0, h, n_steps, reverse)
++                grads = torch.autograd.grad(
++                    out, (y, lo, hi) if fields else (y,), grad_y[start:stop])
++                grad_points[start:stop] = grads[0]
++                if fields:
++                    acc_lo.add_(grads[1])
++                    acc_hi.add_(grads[2])
++        return (grad_points,) + (None,) * 9
++
++
++def eager_rk4_direct_integrate(y0, low, high, lo_scale, hi_scale, acc_lo,
++                               acc_hi, h, n_steps, reverse=False):
++    """flow_triton.rk4_direct_integrate's contract without a fused kernel.
++
++    Direct sampling of the coarse lattice where no fused kernel integrates
++    it (the CPU, FIT_SPIRAL_METAL=0, or lattices a kernel does not take), so
++    that a checkpoint fitted with direct sampling keeps its surface there.
++    Slower than the kernels, and its backward rebuilds the integration under
++    autograd.
++    """
++    if torch.is_grad_enabled() and y0.requires_grad:
++        return _EagerRK4DirectIntegrate.apply(
++            y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps,
++            reverse)
++    return _direct_rk4_no_grad(y0, low, high, lo_scale, hi_scale, h, n_steps,
++                               reverse)
++
++
++class _EagerDirect:
++    # The fused-kernel modules' interface, integrated eagerly.
++    rk4_direct_integrate = staticmethod(eager_rk4_direct_integrate)
++
++
++def _fused_direct_backend(low, high):
++    """``(module, None, False)`` for the fused kernel that integrates these
++    lattices directly (flow_triton on CUDA, flow_metal on MPS), else
++    ``(None, why not, shape)``: ``shape`` is True when the device has a
++    kernel that does not take these lattices. Neither kernel takes a lattice
++    with a single cell along an axis (flow_metal.lattice_shape_problem): their
++    backward clamps its lower corner to size - 2, outside such a lattice."""
++    if flow_triton.rk4_triton_available(low, high):
++        kernel = flow_triton
++    elif flow_metal.rk4_metal_available(low, high):
++        kernel = flow_metal
++    else:
++        return None, f'no fused kernel on {low.device}', False
++    problem = flow_metal.lattice_shape_problem(low, high)
++    if problem is not None:
++        return None, problem, True
++    return kernel, None, False
++
++
+ class CartesianFlowField(nn.Module):
+     """Piecewise-stationary velocity field on two Cartesian lattices.
+ 
+@@ -438,6 +594,11 @@ class CartesianFlowField(nn.Module):
+     inverse), so ``num_stages`` slabs are the sequential composition of
+     ``num_stages`` stationary flows. ``num_stages == 1`` is the original
+     single-field model with identical parameters and state_dict keys.
++
++    It integrates one of two interpolants (FLOW_INTERPOLANTS); see
++    effective_interpolant. ``direct_lr`` (model_flow_field_direct_lr) asks
++    for direct sampling where a fused kernel runs it; pin_interpolant fixes
++    the interpolant a checkpoint was fitted with.
+     """
+ 
+     def __init__(self, resolution, spatial_scale_factor=6, num_stages=1, direct_lr=False):
+@@ -445,6 +606,8 @@ class CartesianFlowField(nn.Module):
+         self.num_stages = int(num_stages)
+         assert self.num_stages >= 1
+         self.direct_lr = direct_lr
++        self.pinned_interpolant = None
++        self._notes = set()
+         self.spatial_scale_factor = int(spatial_scale_factor)
+         resolution = [int(s) for s in resolution]
+         self.flows = nn.ParameterList([
+@@ -459,6 +622,73 @@ class CartesianFlowField(nn.Module):
+         self._lr_grad_acc = None
+         self._pending_direct = False
+ 
++    def pin_interpolant(self, interpolant):
++        """Integrate ``interpolant`` (one of FLOW_INTERPOLANTS) whatever the
++        device's kernels: the interpolant a checkpoint was fitted with.
++        ``None`` returns to the configured choice."""
++        if interpolant is not None and interpolant not in FLOW_INTERPOLANTS:
++            raise ValueError(f'unknown flow interpolant {interpolant!r}')
++        self.pinned_interpolant = interpolant
++
++    def effective_interpolant(self):
++        """The interpolant get_integrator integrates: 'direct_lr' or
++        'upsampled'. Checkpoints record it and the model-state digest names
++        it, since the same parameters place a different surface under each."""
++        return self._resolve_interpolant(strict=False, log=False)[0]
++
++    def _note(self, message, log=True):
++        if log and message not in self._notes:
++            self._notes.add(message)
++            print(message, flush=True)
++
++    def _resolve_interpolant(self, strict=True, log=True):
++        """``(interpolant, backend)``. ``backend`` supplies
++        rk4_direct_integrate for 'direct_lr' (a fused kernel module, or the
++        eager integrator) and is None for 'upsampled'.
++
++        FIT_SPIRAL_DIRECT_LR, when set, decides ('1' direct, anything else
++        upsampled); else a pinned interpolant; else ``direct_lr``. Direct
++        sampling runs on a fused kernel when one takes these lattices. Where
++        none does, a pinned direct interpolant is integrated eagerly (the
++        checkpoint keeps its surface), and so is an explicit
++        FIT_SPIRAL_DIRECT_LR=1 on lattices the device's kernel does not take
++        (a single-cell axis); an explicit request on a device without a fused
++        kernel is refused with the reason, and the configured default falls
++        back to the upsampled field, as main does off CUDA.
++        """
++        override = os.environ.get('FIT_SPIRAL_DIRECT_LR')
++        pinned = self.pinned_interpolant
++        default = pinned == 'direct_lr' if pinned is not None else bool(self.direct_lr)
++        wanted = 'direct_lr' if flow_triton.direct_lr_enabled(default) else 'upsampled'
++        if pinned is not None and wanted != pinned:
++            self._note(f'flow field: FIT_SPIRAL_DIRECT_LR={override} switches the '
++                       f"checkpoint's {pinned} interpolant to {wanted}; the fitted "
++                       'surface moves', log)
++        if wanted == 'upsampled':
++            return 'upsampled', None
++        backend, reason, shape = _fused_direct_backend(self.flows[0], self.flows[1])
++        if backend is not None:
++            return 'direct_lr', backend
++        if pinned == 'direct_lr':
++            self._note(f"flow field: {reason}; integrating the checkpoint's direct "
++                       'low-resolution sampling eagerly (slower than a fused kernel)', log)
++            return 'direct_lr', _EagerDirect
++        if shape and flow_triton.direct_lr_requested():
++            self._note(f'flow field: {reason}; FIT_SPIRAL_DIRECT_LR=1 integrates direct '
++                       'low-resolution sampling eagerly (slower than a fused kernel)', log)
++            return 'direct_lr', _EagerDirect
++        if flow_triton.direct_lr_requested():
++            if strict:
++                raise RuntimeError(
++                    'FIT_SPIRAL_DIRECT_LR=1 asks for direct low-resolution sampling, which only '
++                    'the fused kernels run (Triton on CUDA, Metal on MPS; float32 lattices): '
++                    f'{reason} (lattices on {self.flows[0].device}, {self.flows[0].dtype}). '
++                    'Unset it, or set FIT_SPIRAL_DIRECT_LR=0, for the upsampled field.')
++            return 'direct_lr', None
++        self._note(f'flow field: {reason}, using the upsampled field '
++                   '(model_flow_field_direct_lr applies only where a fused kernel runs)', log)
++        return 'upsampled', None
++
+     def _prepare_upsampled_fields(self):
+         # Shared state for get_sampler / get_integrator in upsampled-LR mode.
+         # Returns (low_field, high_field, acc), each [num_stages, 3, Z, Y, X];
+@@ -488,10 +718,11 @@ class CartesianFlowField(nn.Module):
+         self._pending_lr_upsampled = lr_upsampled
+         return low_field, high_field, self._field_grad_acc
+ 
+-    def _get_direct_integrator(self):
++    def _get_direct_integrator(self, backend):
+         # Direct-LR mode: sample the LR lattice at query points instead of
+-        # upsampling it to HR every step (FIT_SPIRAL_DIRECT_LR=1). Field
+-        # gradients accumulate into per-lattice buffers.
++        # upsampling it to HR every step. Field gradients accumulate into
++        # per-lattice buffers. `backend` provides rk4_direct_integrate:
++        # flow_triton on CUDA, flow_metal on MPS, else the eager integrator.
+         lr_flow, hr_flow = self.flows[0], self.flows[1]
+         low, high = lr_flow, hr_flow
+         training_field = torch.is_grad_enabled() and (
+@@ -516,7 +747,7 @@ class CartesianFlowField(nn.Module):
+         low_c, high_c = low.contiguous(), high.contiguous()
+ 
+         def integrate(y_flat, h, n_steps, reverse=False):
+-            return flow_triton.rk4_direct_integrate(
++            return backend.rk4_direct_integrate(
+                 y_flat, low_c, high_c, 1.0, 1.0, acc_lo, acc_hi, h, n_steps,
+                 reverse)
+ 
+@@ -530,18 +761,9 @@ class CartesianFlowField(nn.Module):
+         whole walk is one autograd node (see flow_triton); the eager fallback
+         composes one _RK4SparseFlowIntegrate node per slab.
+         """
+-        if flow_triton.direct_lr_enabled(self.direct_lr):
+-            if flow_triton.rk4_triton_available(self.flows[0], self.flows[1]):
+-                return self._get_direct_integrator()
+-            if flow_triton.direct_lr_requested():
+-                raise RuntimeError(
+-                    'FIT_SPIRAL_DIRECT_LR=1 asks for direct low-resolution sampling, which exists only in the '
+-                    f'fused Triton kernel (CUDA float32 lattices; here {self.flows[0].device}, {self.flows[0].dtype}). '
+-                    'Unset it, or set FIT_SPIRAL_DIRECT_LR=0, for the upsampled field.')
+-            if not getattr(self, '_upsampled_noted', False):
+-                self._upsampled_noted = True
+-                print(f'flow field: no fused kernel on {self.flows[0].device}, using the upsampled field '
+-                      '(model_flow_field_direct_lr applies only where the kernel runs)', flush=True)
++        interpolant, backend = self._resolve_interpolant()
++        if interpolant == 'direct_lr':
++            return self._get_direct_integrator(backend)
+         low_field, high_field, acc = self._prepare_upsampled_fields()
+ 
+         if flow_triton.rk4_triton_available(low_field, high_field, acc):
+diff --git a/spiral-fitting/flow_metal.py b/spiral-fitting/flow_metal.py
+new file mode 100644
+index 000000000..edf614ddc
+--- /dev/null
++++ b/spiral-fitting/flow_metal.py
+@@ -0,0 +1,475 @@
++"""Fused Metal RK4 flow integration (direct low-resolution sampling) on MPS.
++
++The Metal counterpart of flow_triton's TritonRK4DirectIntegrate, the path the
++shipped default configuration (Cartesian field, model_flow_field_direct_lr)
++takes on CUDA. Without it MPS falls back to the upsampled field: every step
++upsamples the low-resolution lattice to full resolution, and each slab's
++integration runs eagerly (two grid_samples plus stage arithmetic per RK4
++stage sample forward, ~25 ops per stage in the adjoint). It also fits a
++slightly different interpolant than CUDA (see flow_triton.direct_lr_enabled).
++
++Here, as in the Triton kernels, one thread integrates one point through every
++(slab, step, stage) sample in registers, sampling the low-resolution lattice
++directly, and one thread runs that point's whole adjoint sweep, scattering the
++two field gradients with float atomics into the caller-owned accumulators.
++The kernels follow _rk4d_fwd_kernel / _rk4d_bwd_kernel term by term, so the
++numerical contract is flow_triton's: same arithmetic and evaluation order, with
++mul+add contraction into FMAs and atomic accumulation order free.
++tests/test_flow_direct_fused.py checks both fused backends against an eager
++PyTorch implementation of the same integrator.
++
++Compiled once per process with torch.mps.compile_shader (PyTorch's safe math
++mode). Set FIT_SPIRAL_METAL=0 to turn the kernels off. Lattices with a single
++cell along any axis are not taken (lattice_shape_problem): the field then
++integrates as it does without a kernel (CartesianFlowField.get_integrator).
++"""
++import os
++
++import torch
++
++import flow_triton
++
++_GROUP = 256
++_LIB = None
++
++_SOURCE = r'''
++#include <metal_stdlib>
++using namespace metal;
++
++// fp: lo az,bz,ay,by,ax,bx, lo_scale, hi az,bz,ay,by,ax,bx, hi_scale,
++//     h, h/2, h/6
++// ip: n, loZ, loY, loX, hiZ, hiY, hiX, n_steps, num_slabs
++struct Lattice {
++    float az, bz, ay, by, ax, bx, scale;
++    int Z, Y, X;
++    long ch;      // one channel: Z * Y * X
++    long stride;  // one slab: 3 channels
++};
++
++inline Lattice lattice(constant float* fp, constant long* ip, int which) {
++    Lattice l;
++    const int f = which * 7;
++    const int i = 1 + which * 3;
++    l.az = fp[f + 0]; l.bz = fp[f + 1];
++    l.ay = fp[f + 2]; l.by = fp[f + 3];
++    l.ax = fp[f + 4]; l.bx = fp[f + 5];
++    l.scale = fp[f + 6];
++    l.Z = int(ip[i + 0]); l.Y = int(ip[i + 1]); l.X = int(ip[i + 2]);
++    l.ch = long(l.Z) * long(l.Y) * long(l.X);
++    l.stride = l.ch * 3;
++    return l;
++}
++
++// One trilinear sample (border clamp, ATen grid_sampler_3d corner weights).
++inline float3 sample_one(device const float* ptr, float pz, float py, float px,
++                         thread const Lattice& l) {
++    const float zm1f = float(l.Z - 1);
++    const float ym1f = float(l.Y - 1);
++    const float xm1f = float(l.X - 1);
++    const float cz = min(max(pz * l.az + l.bz, 0.0f), zm1f);
++    const float cy = min(max(py * l.ay + l.by, 0.0f), ym1f);
++    const float cx = min(max(px * l.ax + l.bx, 0.0f), xm1f);
++    const float z0f = floor(cz);
++    const float y0f = floor(cy);
++    const float x0f = floor(cx);
++    const int z0 = int(z0f);
++    const int y0 = int(y0f);
++    const int x0 = int(x0f);
++    const float wz1 = cz - z0f;
++    const float wy1 = cy - y0f;
++    const float wx1 = cx - x0f;
++    const float wz0 = (z0f + 1.0f) - cz;
++    const float wy0 = (y0f + 1.0f) - cy;
++    const float wx0 = (x0f + 1.0f) - cx;
++    float v0 = 0.0f;
++    float v1 = 0.0f;
++    float v2 = 0.0f;
++    for (int dz = 0; dz < 2; ++dz) {
++        for (int dy = 0; dy < 2; ++dy) {
++            for (int dx = 0; dx < 2; ++dx) {
++                const int z = z0 + dz;
++                const int y = y0 + dy;
++                const int x = x0 + dx;
++                const float wz = dz == 1 ? wz1 : wz0;
++                const float wy = dy == 1 ? wy1 : wy0;
++                const float wx = dx == 1 ? wx1 : wx0;
++                const float w = (wx * wy) * wz;
++                // z, y, x >= 0 after the clamp (a NaN coordinate is flushed
++                // to 0 by the fmax/fmin clamp, as in the Triton kernel).
++                if (z < l.Z && y < l.Y && x < l.X) {
++                    const long idx = (long(z) * l.Y + y) * l.X + x;
++                    v0 += ptr[idx] * w;
++                    v1 += ptr[l.ch + idx] * w;
++                    v2 += ptr[2 * l.ch + idx] * w;
++                }
++            }
++        }
++    }
++    return float3(v0, v1, v2);
++}
++
++inline float3 sample_pair(float3 p, device const float* lo,
++                          thread const Lattice& L, device const float* hi,
++                          thread const Lattice& H) {
++    const float3 a = sample_one(lo, p.x, p.y, p.z, L);
++    const float3 b = sample_one(hi, p.x, p.y, p.z, H);
++    return float3(a.x * L.scale + b.x * H.scale,
++                  a.y * L.scale + b.y * H.scale,
++                  a.z * L.scale + b.z * H.scale);
++}
++
++// Points are (z, y, x) in float3 (.x = z, .y = y, .z = x).
++inline float3 load3(device const float* p, long row) {
++    return float3(p[row * 3 + 0], p[row * 3 + 1], p[row * 3 + 2]);
++}
++
++inline void store3(device float* p, long row, float3 v) {
++    p[row * 3 + 0] = v.x;
++    p[row * 3 + 1] = v.y;
++    p[row * 3 + 2] = v.z;
++}
++
++template <bool REVERSE, bool STORE_STAGES>
++kernel void rk4d_fwd(device const float* y_buf [[buffer(0)]],
++                     device float* out [[buffer(1)]],
++                     device float* stages [[buffer(2)]],
++                     device const float* lo_base [[buffer(3)]],
++                     device const float* hi_base [[buffer(4)]],
++                     constant float* fp [[buffer(5)]],
++                     constant long* ip [[buffer(6)]],
++                     uint gid [[thread_position_in_grid]]) {
++    const long n = ip[0];
++    const long i = long(gid);
++    if (i >= n) {
++        return;
++    }
++    const Lattice L = lattice(fp, ip, 0);
++    const Lattice H = lattice(fp, ip, 1);
++    const float h = fp[14];
++    const float h_half = fp[15];
++    const float h_sixth = fp[16];
++    const int n_steps = int(ip[7]);
++    const int num_slabs = int(ip[8]);
++    float3 y = load3(y_buf, i);
++    for (int step = 0; step < n_steps * num_slabs; ++step) {
++        int slab = step / n_steps;
++        if (REVERSE) {
++            slab = num_slabs - 1 - slab;
++        }
++        device const float* lo = lo_base + long(slab) * L.stride;
++        device const float* hi = hi_base + long(slab) * H.stride;
++        if (STORE_STAGES) {
++            store3(stages, long(step * 4 + 0) * n + i, y);
++        }
++        const float3 k1 = sample_pair(y, lo, L, hi, H);
++        const float3 x2 = float3(y.x + h_half * k1.x, y.y + h_half * k1.y,
++                                 y.z + h_half * k1.z);
++        if (STORE_STAGES) {
++            store3(stages, long(step * 4 + 1) * n + i, x2);
++        }
++        const float3 k2 = sample_pair(x2, lo, L, hi, H);
++        const float3 x3 = float3(y.x + h_half * k2.x, y.y + h_half * k2.y,
++                                 y.z + h_half * k2.z);
++        if (STORE_STAGES) {
++            store3(stages, long(step * 4 + 2) * n + i, x3);
++        }
++        const float3 k3 = sample_pair(x3, lo, L, hi, H);
++        const float3 x4 = float3(y.x + h * k3.x, y.y + h * k3.y,
++                                 y.z + h * k3.z);
++        if (STORE_STAGES) {
++            store3(stages, long(step * 4 + 3) * n + i, x4);
++        }
++        const float3 k4 = sample_pair(x4, lo, L, hi, H);
++        y = float3(
++            y.x + h_sixth * (((k1.x + 2.0f * k2.x) + 2.0f * k3.x) + k4.x),
++            y.y + h_sixth * (((k1.y + 2.0f * k2.y) + 2.0f * k3.y) + k4.y),
++            y.z + h_sixth * (((k1.z + 2.0f * k2.z) + 2.0f * k3.z) + k4.z));
++    }
++    store3(out, i, y);
++}
++
++// Sampler backward for one field: scatter dL/d(field values) into acc
++// (unscaled; the caller applies the field's value scale to the whole
++// accumulator afterwards) and return dL/d(point).
++template <bool HAS_ACC>
++inline float3 bwd_one(float3 g, float3 p, device const float* ptr,
++                      device atomic_float* acc, thread const Lattice& l) {
++    const float zm1f = float(l.Z - 1);
++    const float ym1f = float(l.Y - 1);
++    const float xm1f = float(l.X - 1);
++    const float zm2f = float(l.Z - 2);
++    const float ym2f = float(l.Y - 2);
++    const float xm2f = float(l.X - 2);
++    const float crz = p.x * l.az + l.bz;
++    const float cry = p.y * l.ay + l.by;
++    const float crx = p.z * l.ax + l.bx;
++    float cz = min(max(crz, 0.0f), zm1f);
++    float cy = min(max(cry, 0.0f), ym1f);
++    float cx = min(max(crx, 0.0f), xm1f);
++    cz = isnan(crz) ? crz : cz;
++    cy = isnan(cry) ? cry : cy;
++    cx = isnan(crx) ? crx : cx;
++    const float lz = min(max(floor(isnan(cz) ? 0.0f : cz), 0.0f), zm2f);
++    const float ly = min(max(floor(isnan(cy) ? 0.0f : cy), 0.0f), ym2f);
++    const float lx = min(max(floor(isnan(cx) ? 0.0f : cx), 0.0f), xm2f);
++    const float fz1 = cz - lz;
++    const float fy1 = cy - ly;
++    const float fx1 = cx - lx;
++    const float fz0 = 1.0f - fz1;
++    const float fy0 = 1.0f - fy1;
++    const float fx0 = 1.0f - fx1;
++    const int z0 = int(lz);
++    const int y0 = int(ly);
++    const int x0 = int(lx);
++    float gcz = 0.0f;
++    float gcy = 0.0f;
++    float gcx = 0.0f;
++    for (int dz = 0; dz < 2; ++dz) {
++        for (int dy = 0; dy < 2; ++dy) {
++            for (int dx = 0; dx < 2; ++dx) {
++                const float fz = dz == 1 ? fz1 : fz0;
++                const float fy = dy == 1 ? fy1 : fy0;
++                const float fx = dx == 1 ? fx1 : fx0;
++                const float w = (fz * fy) * fx;
++                const long idx = (long(z0 + dz) * l.Y + (y0 + dy)) * l.X + (x0 + dx);
++                if (HAS_ACC) {
++                    atomic_fetch_add_explicit(acc + idx, g.x * w,
++                                              memory_order_relaxed);
++                    atomic_fetch_add_explicit(acc + l.ch + idx, g.y * w,
++                                              memory_order_relaxed);
++                    atomic_fetch_add_explicit(acc + 2 * l.ch + idx, g.z * w,
++                                              memory_order_relaxed);
++                }
++                const float v0 = ptr[idx];
++                const float v1 = ptr[l.ch + idx];
++                const float v2 = ptr[2 * l.ch + idx];
++                const float vdg = ((v0 * g.x + v1 * g.y) + v2 * g.z) * l.scale;
++                const float sz = dz == 1 ? 1.0f : -1.0f;
++                const float sy = dy == 1 ? 1.0f : -1.0f;
++                const float sx = dx == 1 ? 1.0f : -1.0f;
++                gcz += ((vdg * sz) * fy) * fx;
++                gcy += ((vdg * sy) * fz) * fx;
++                gcx += ((vdg * sx) * fz) * fy;
++            }
++        }
++    }
++    const float mz = (crz >= 0.0f && crz <= zm1f) ? 1.0f : 0.0f;
++    const float my = (cry >= 0.0f && cry <= ym1f) ? 1.0f : 0.0f;
++    const float mx = (crx >= 0.0f && crx <= xm1f) ? 1.0f : 0.0f;
++    return float3((gcz * mz) * l.az, (gcy * my) * l.ay, (gcx * mx) * l.ax);
++}
++
++template <bool HAS_ACC>
++inline float3 bwd_stage_pair(float3 g, float3 p,
++                             device const float* lo, device atomic_float* acc_lo,
++                             thread const Lattice& L,
++                             device const float* hi, device atomic_float* acc_hi,
++                             thread const Lattice& H) {
++    const float3 a = bwd_one<HAS_ACC>(g, p, lo, acc_lo, L);
++    const float3 b = bwd_one<HAS_ACC>(g, p, hi, acc_hi, H);
++    return float3(a.x + b.x, a.y + b.y, a.z + b.z);
++}
++
++template <bool REVERSE, bool HAS_ACC>
++kernel void rk4d_bwd(device const float* grad_y [[buffer(0)]],
++                     device float* grad_pts [[buffer(1)]],
++                     device const float* stages [[buffer(2)]],
++                     device const float* lo_base [[buffer(3)]],
++                     device const float* hi_base [[buffer(4)]],
++                     device float* acc_lo_base [[buffer(5)]],
++                     device float* acc_hi_base [[buffer(6)]],
++                     constant float* fp [[buffer(7)]],
++                     constant long* ip [[buffer(8)]],
++                     uint gid [[thread_position_in_grid]]) {
++    const long n = ip[0];
++    const long i = long(gid);
++    if (i >= n) {
++        return;
++    }
++    const Lattice L = lattice(fp, ip, 0);
++    const Lattice H = lattice(fp, ip, 1);
++    const float h = fp[14];
++    const float h_half = fp[15];
++    const float h_sixth = fp[16];
++    const int n_steps = int(ip[7]);
++    const int num_slabs = int(ip[8]);
++    float3 g = load3(grad_y, i);
++    for (int step = n_steps * num_slabs - 1; step >= 0; --step) {
++        int slab = step / n_steps;
++        if (REVERSE) {
++            slab = num_slabs - 1 - slab;
++        }
++        const long lo_off = long(slab) * L.stride;
++        const long hi_off = long(slab) * H.stride;
++        device const float* lo = lo_base + lo_off;
++        device const float* hi = hi_base + hi_off;
++        device atomic_float* acc_lo = (device atomic_float*)(acc_lo_base + lo_off);
++        device atomic_float* acc_hi = (device atomic_float*)(acc_hi_base + hi_off);
++        const float3 g6 = float3(g.x * h_sixth, g.y * h_sixth, g.z * h_sixth);
++        float3 p = load3(stages, long(step * 4 + 3) * n + i);
++        const float3 b4 = bwd_stage_pair<HAS_ACC>(g6, p, lo, acc_lo, L, hi, acc_hi, H);
++        p = load3(stages, long(step * 4 + 2) * n + i);
++        const float3 b3 = bwd_stage_pair<HAS_ACC>(
++            float3(g6.x * 2.0f + b4.x * h, g6.y * 2.0f + b4.y * h,
++                   g6.z * 2.0f + b4.z * h),
++            p, lo, acc_lo, L, hi, acc_hi, H);
++        p = load3(stages, long(step * 4 + 1) * n + i);
++        const float3 b2 = bwd_stage_pair<HAS_ACC>(
++            float3(g6.x * 2.0f + b3.x * h_half, g6.y * 2.0f + b3.y * h_half,
++                   g6.z * 2.0f + b3.z * h_half),
++            p, lo, acc_lo, L, hi, acc_hi, H);
++        p = load3(stages, long(step * 4 + 0) * n + i);
++        const float3 b1 = bwd_stage_pair<HAS_ACC>(
++            float3(g6.x + b2.x * h_half, g6.y + b2.y * h_half,
++                   g6.z + b2.z * h_half),
++            p, lo, acc_lo, L, hi, acc_hi, H);
++        g = float3((((g.x + b4.x) + b3.x) + b2.x) + b1.x,
++                   (((g.y + b4.y) + b3.y) + b2.y) + b1.y,
++                   (((g.z + b4.z) + b3.z) + b2.z) + b1.z);
++    }
++    store3(grad_pts, i, g);
++}
++
++#define FWD(NAME, REV, STORE) \
++template [[host_name(NAME)]] kernel void rk4d_fwd<REV, STORE>( \
++    device const float*, device float*, device float*, device const float*, \
++    device const float*, constant float*, constant long*, uint);
++FWD("rk4d_fwd", false, false)
++FWD("rk4d_fwd_rev", true, false)
++FWD("rk4d_fwd_stages", false, true)
++FWD("rk4d_fwd_stages_rev", true, true)
++
++#define BWD(NAME, REV, ACC) \
++template [[host_name(NAME)]] kernel void rk4d_bwd<REV, ACC>( \
++    device const float*, device float*, device const float*, \
++    device const float*, device const float*, device float*, device float*, \
++    constant float*, constant long*, uint);
++BWD("rk4d_bwd", false, false)
++BWD("rk4d_bwd_rev", true, false)
++BWD("rk4d_bwd_acc", false, true)
++BWD("rk4d_bwd_acc_rev", true, true)
++'''
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SOURCE)
++    return _LIB
++
++
++def rk4_metal_available(*tensors):
++    # The device and dtype test. Whether the kernels take the lattices'
++    # shape is lattice_shape_problem's question.
++    if os.environ.get('FIT_SPIRAL_METAL', '1') == '0':
++        return False
++    if not torch.backends.mps.is_available():
++        return False
++    return all(
++        t.device.type == 'mps' and t.dtype == torch.float32
++        for t in tensors if t is not None
++    )
++
++
++def lattice_shape_problem(low, high):
++    """Why the fused direct-LR kernels (these and flow_triton's) cannot
++    integrate these lattices, or None.
++
++    Their backward's trilinear corner arithmetic needs two cells along every
++    axis of both lattices (its lower corner is clamped to size - 2). A narrow
++    fit window gives fewer: 100 slices with no z margin are six fine z cells
++    at the default 16-voxel spacing, so one coarse cell at scale 6.
++    """
++    for name, field in (('coarse', low), ('fine', high)):
++        for axis, size in zip('zyx', field.shape[2:]):
++            if int(size) < 2:
++                return (f'the {name} lattice has {int(size)} cell'
++                        f'{"" if int(size) == 1 else "s"} along {axis} '
++                        f'(shape {tuple(field.shape[2:])}; the fused kernels '
++                        'need at least 2 per axis)')
++    return None
++
++
++def _params(n, low, high, lo_scale, hi_scale, h, n_steps):
++    problem = lattice_shape_problem(low, high)
++    if problem is not None:
++        raise ValueError(problem)
++    g = flow_triton._field_geoms(low, high)
++    fp = [*g[:6], float(lo_scale), *g[6:], float(hi_scale),
++          float(h), float(h / 2), float(h / 6)]
++    ip = [int(n), *(int(s) for s in low.shape[2:]),
++          *(int(s) for s in high.shape[2:]), int(n_steps), int(low.shape[0])]
++    return fp, ip
++
++
++def _run_direct_fwd(y0, low, high, lo_scale, hi_scale, h, n_steps, reverse,
++                    stages):
++    n = y0.shape[0]
++    out = torch.empty_like(y0)
++    if n > 0:
++        fp, ip = _params(n, low, high, lo_scale, hi_scale, h, n_steps)
++        name = 'rk4d_fwd' + ('_stages' if stages is not None else '') \
++            + ('_rev' if reverse else '')
++        getattr(_lib(), name)(
++            y0, out, stages if stages is not None else out,
++            low, high, fp, ip, threads=n, group_size=_GROUP)
++    return out
++
++
++def rk4_direct_integrate(y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi,
++                         h, n_steps, reverse=False):
++    # Same contract as flow_triton.rk4_direct_integrate: low :: slabs, 3, Zl,
++    # Yl, Xl and high :: slabs, 3, Z, Y, X, contiguous; the slabs are applied
++    # in order (reverse order with `reverse`).
++    if torch.is_grad_enabled() and y0.requires_grad:
++        return MetalRK4DirectIntegrate.apply(
++            y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps,
++            reverse)
++    return _run_direct_fwd(
++        y0.contiguous(), low, high, lo_scale, hi_scale, h, n_steps, reverse,
++        None)
++
++
++class MetalRK4DirectIntegrate(torch.autograd.Function):
++    # RK4 integration sampling the LR lattice directly (no per-step upsample).
++    # Field gradients are scattered unscaled into the two caller-owned
++    # accumulators; the caller applies each field's value scale afterwards
++    # (see CartesianFlowField.apply_accumulated_field_grad).
++
++    @staticmethod
++    def forward(ctx, y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h,
++                n_steps, reverse):
++        ctx.set_materialize_grads(False)
++        y0 = y0.contiguous()
++        stages = flow_triton._stage_buffer(y0, low.shape[0], n_steps)
++        out = _run_direct_fwd(
++            y0, low, high, lo_scale, hi_scale, h, n_steps, reverse, stages)
++        ctx.save_for_backward(low, high, stages)
++        ctx.scales = (float(lo_scale), float(hi_scale))
++        ctx.accs = (acc_lo, acc_hi)
++        ctx.h = float(h)
++        ctx.n_steps = int(n_steps)
++        ctx.reverse = bool(reverse)
++        return out
++
++    @staticmethod
++    def backward(ctx, grad_y):
++        if grad_y is None:
++            return (None,) * 10
++        low, high, stages = ctx.saved_tensors
++        grad_y = grad_y.contiguous()
++        n = grad_y.shape[0]
++        grad_pts = torch.empty_like(grad_y)
++        acc_lo, acc_hi = ctx.accs
++        lo_scale, hi_scale = ctx.scales
++        if n > 0:
++            fp, ip = _params(n, low, high, lo_scale, hi_scale, ctx.h,
++                             ctx.n_steps)
++            has_acc = acc_lo is not None
++            name = 'rk4d_bwd' + ('_acc' if has_acc else '') \
++                + ('_rev' if ctx.reverse else '')
++            getattr(_lib(), name)(
++                grad_y, grad_pts, stages, low, high,
++                acc_lo if has_acc else low, acc_hi if has_acc else high,
++                fp, ip, threads=n, group_size=_GROUP)
++        return grad_pts, None, None, None, None, None, None, None, None, None
+diff --git a/spiral-fitting/gap_metal.py b/spiral-fitting/gap_metal.py
+new file mode 100644
+index 000000000..89b5c59b3
+--- /dev/null
++++ b/spiral-fitting/gap_metal.py
+@@ -0,0 +1,519 @@
++"""Fused Metal kernels for the gap-expander winding radii on Apple GPUs (MPS).
++
++The Metal counterpart of gap_triton.py, which runs only on CUDA. Without a
++fused kernel, MPS takes the eager path: GapExpandingTransform materialises the
++whole [N, num_windings] pipeline (winding coordinates, a grid_sample of the
++logit lattice, the lower-bounded softplus, a cumsum and the bracketing
++gathers, plus searchsorted for the inverse) and its backward again. Here one
++thread walks one point's windings in registers and keeps only the two
++bracketing radii; the backward re-walks them and scatters the logit-lattice
++gradient with float atomics.
++
++The kernels follow gap_triton's arithmetic and evaluation order term by term,
++so the numerical contract is the same: per-winding arithmetic as the eager
++path, a sequential running sum instead of torch.cumsum's scan order, possible
++mul+add contraction into FMAs, and atomic accumulation order in the backward.
++tests/test_gap_fused.py checks both fused backends against the eager path.
++
++One difference from the Triton kernels changes a gradient, at one boundary:
++the point gradient is zero exactly on the logit lattice's last row or column,
++as on MPS's eager path (gathers that repeat that row or column:
++geom_utils.gather_grid_sample_border), where the Triton kernels take the slope
++towards a missing, zero-weighted neighbour. (CUDA's eager path, grid_sample,
++gives no gradient on the first row or column either; this kernel, like MPS's
++eager path, keeps the one-sided slope there.)
++
++Two further differences from the Triton kernels change no result:
++- Each thread stops at its own last useful winding instead of its block's.
++  The Triton kernels walk to the block's largest bracketing index, and every
++  winding past a point's own contributes nothing to that point.
++- Lattice indices are clamped into the lattice before loads, so a NaN
++  coordinate cannot read out of bounds. Finite coordinates are already in
++  range after the border clamp.
++
++The kernels are compiled once per process with torch.mps.compile_shader
++(PyTorch's safe math mode). Set FIT_SPIRAL_METAL=0 to use the eager path.
++"""
++import math
++import os
++
++import torch
++
++_TWO_PI = 2 * math.pi
++_GROUP = 256
++_LIB = None
++
++_SOURCE = r'''
++#include <metal_stdlib>
++using namespace metal;
++
++// max(x, 0) + log(1 + exp(-abs(x))) is stable in both tails.
++inline float gap_softplus(float v) {
++    return max(v, 0.0f) + log(1.0f + exp(-abs(v)));
++}
++
++// Avoid exp(-value) overflow in the negative tail.
++inline float gap_sigmoid(float v) {
++    float e = exp(-abs(v));
++    return v >= 0.0f ? 1.0f / (1.0f + e) : e / (1.0f + e);
++}
++
++struct RowWeights {
++    float uy_raw;
++    int y0;
++    float wy0;
++    float wy1;
++    bool y1_ok;
++};
++
++// z -> grid_sample row coordinate and bilinear row weights, shared by every
++// winding of a point (ATen grid_sampler_2d, align_corners=True, border).
++inline RowWeights row_weights(float z, float min_z, float zrange, int nz,
++                              float nzm1f) {
++    RowWeights r;
++    float zg = (z - min_z) / zrange * 2.0f - 1.0f;
++    r.uy_raw = ((zg + 1.0f) / 2.0f) * nzm1f;
++    float uy = min(max(r.uy_raw, 0.0f), nzm1f);
++    float y0f = floor(uy);
++    r.y0 = clamp(int(y0f), 0, nz - 1);
++    r.wy1 = uy - y0f;
++    r.wy0 = (y0f + 1.0f) - uy;
++    r.y1_ok = r.y0 + 1 < nz;
++    return r;
++}
++
++struct LogitSample {
++    float logit;
++    int x0;
++    float wx0;
++    float wx1;
++    bool x1_ok;
++    float v_nw;
++    float v_ne;
++    float v_sw;
++    float v_se;
++};
++
++// Bilinear sample of the logit lattice at (uy, ux) with border padding.
++inline LogitSample sample_logit(device const float* logits, float ux_raw,
++                                RowWeights r, int t, float tm1f) {
++    LogitSample s;
++    float ux = min(max(ux_raw, 0.0f), tm1f);
++    float x0f = floor(ux);
++    s.x0 = clamp(int(x0f), 0, t - 1);
++    s.wx1 = ux - x0f;
++    s.wx0 = (x0f + 1.0f) - ux;
++    s.x1_ok = s.x0 + 1 < t;
++    long base0 = long(r.y0) * long(t);
++    long base1 = base0 + long(t);
++    s.v_nw = logits[base0 + s.x0];
++    s.v_ne = s.x1_ok ? logits[base0 + s.x0 + 1] : 0.0f;
++    s.v_sw = r.y1_ok ? logits[base1 + s.x0] : 0.0f;
++    s.v_se = (r.y1_ok && s.x1_ok) ? logits[base1 + s.x0 + 1] : 0.0f;
++    s.logit = (s.v_nw * (s.wx0 * r.wy0) + s.v_ne * (s.wx1 * r.wy0))
++        + (s.v_sw * (s.wx0 * r.wy1) + s.v_se * (s.wx1 * r.wy1));
++    return s;
++}
++
++// Winding w's grid_sample column coordinate at normalised angle tn.
++inline float winding_ux(device const float* idx, int w, float tn,
++                        float idx_total, float tm1f) {
++    float idx_w = idx[w];
++    float idx_w1 = idx[w + 1];
++    float coord = idx_w + tn * (idx_w1 - idx_w);
++    float xg = coord / idx_total * 2.0f - 1.0f;
++    return ((xg + 1.0f) / 2.0f) * tm1f;
++}
++
++template <bool SEARCH, bool HAS_TF>
++kernel void gap_fwd(device const float* theta [[buffer(0)]],
++                    device const float* zs [[buffer(1)]],
++                    device long* iw_buf [[buffer(2)]],
++                    device const float* target [[buffer(3)]],
++                    device float* r_in_buf [[buffer(4)]],
++                    device float* r_out_buf [[buffer(5)]],
++                    device const float* logits [[buffer(6)]],
++                    device const float* idx [[buffer(7)]],
++                    device const float* dr_buf [[buffer(8)]],
++                    constant long& n_points [[buffer(9)]],
++                    constant long& n_windings [[buffer(10)]],
++                    constant long& n_t [[buffer(11)]],
++                    constant long& n_z [[buffer(12)]],
++                    constant float& tm1f [[buffer(13)]],
++                    constant float& nzm1f [[buffer(14)]],
++                    constant float& two_pi [[buffer(15)]],
++                    constant float& idx_total [[buffer(16)]],
++                    constant float& min_z [[buffer(17)]],
++                    constant float& zrange [[buffer(18)]],
++                    constant float& tf [[buffer(19)]],
++                    constant float& min_gap [[buffer(20)]],
++                    constant float& softplus_bias [[buffer(21)]],
++                    constant float& softplus_denominator [[buffer(22)]],
++                    constant float& softplus_scale [[buffer(23)]],
++                    uint gid [[thread_position_in_grid]]) {
++    if (long(gid) >= n_points) {
++        return;
++    }
++    const int W = int(n_windings);
++    const int T = int(n_t);
++    const float dr = dr_buf[0];
++    const float tn = theta[gid] / two_pi;
++    const RowWeights r = row_weights(zs[gid], min_z, zrange, int(n_z), nzm1f);
++    const float wz = dr * tn;
++
++    int iw = 0;
++    bool found = false;
++    float tgt = 0.0f;
++    int w_stop = W;
++    if (SEARCH) {
++        tgt = target[gid];
++    } else {
++        iw = int(iw_buf[gid]);
++        // Nothing past the bracketing pair is consumed.
++        w_stop = min(iw + 2, W);
++    }
++
++    float running = 0.0f;
++    float r_in = 0.0f;
++    float r_out = 0.0f;
++    float r_prev = 0.0f;
++    for (int w = 0; w < w_stop; ++w) {
++        const float ux_raw = winding_ux(idx, w, tn, idx_total, tm1f);
++        const LogitSample s = sample_logit(logits, ux_raw, r, T, tm1f);
++        const float argument = softplus_bias + softplus_scale * s.logit;
++        const float ratio = gap_softplus(argument) / softplus_denominator;
++        float gap = min_gap + (dr - min_gap) * ratio;
++        if (HAS_TF) {
++            gap = dr + tf * (gap - dr);
++        }
++        const float radii_w = wz + running;
++        if (SEARCH) {
++            const bool newly = !found && radii_w >= tgt;
++            const int iw_new = min(max(w - 1, 0), W - 2);
++            // found at w >= 1: the bracketing radii are the previous and current
++            if (newly && iw_new == w - 1) {
++                r_in = r_prev;
++                r_out = radii_w;
++            }
++            // found at w == 0 (clip): the inner radius is the current one
++            if (newly && iw_new == w) {
++                r_in = radii_w;
++            }
++            if (newly) {
++                iw = iw_new;
++            }
++            found = found || newly;
++            // the outer radius for the w == 0 case arrives one iteration later
++            if (found && w == iw + 1) {
++                r_out = radii_w;
++            }
++            // never-found default: iw = W - 2, bracketed by the last two radii
++            if (!found && w == W - 2) {
++                r_in = radii_w;
++            }
++            if (!found && w == W - 1) {
++                r_out = radii_w;
++            }
++            if (!found) {
++                iw = W - 2;
++            }
++            r_prev = radii_w;
++            if (found && w >= iw + 1) {
++                break;  // later windings change nothing
++            }
++        } else {
++            if (w == iw) {
++                r_in = radii_w;
++            }
++            if (w == iw + 1) {
++                r_out = radii_w;
++            }
++        }
++        running = running + gap;
++    }
++    r_in_buf[gid] = r_in;
++    r_out_buf[gid] = r_out;
++    if (SEARCH) {
++        iw_buf[gid] = long(iw);
++    }
++}
++
++template <bool HAS_TF>
++kernel void gap_bwd(device const float* theta [[buffer(0)]],
++                    device const float* zs [[buffer(1)]],
++                    device const long* iw_buf [[buffer(2)]],
++                    device const float* g_in_buf [[buffer(3)]],
++                    device const float* g_out_buf [[buffer(4)]],
++                    device float* g_theta_buf [[buffer(5)]],
++                    device float* g_z_buf [[buffer(6)]],
++                    device float* g_dr_buf [[buffer(7)]],
++                    device float* g_logits [[buffer(8)]],
++                    device const float* logits [[buffer(9)]],
++                    device const float* idx [[buffer(10)]],
++                    device const float* dr_buf [[buffer(11)]],
++                    constant long& n_points [[buffer(12)]],
++                    constant long& n_windings [[buffer(13)]],
++                    constant long& n_t [[buffer(14)]],
++                    constant long& n_z [[buffer(15)]],
++                    constant float& tm1f [[buffer(16)]],
++                    constant float& nzm1f [[buffer(17)]],
++                    constant float& two_pi [[buffer(18)]],
++                    constant float& idx_total [[buffer(19)]],
++                    constant float& min_z [[buffer(20)]],
++                    constant float& zrange [[buffer(21)]],
++                    constant float& tf [[buffer(22)]],
++                    constant float& min_gap [[buffer(23)]],
++                    constant float& softplus_bias [[buffer(24)]],
++                    constant float& softplus_denominator [[buffer(25)]],
++                    constant float& softplus_scale [[buffer(26)]],
++                    uint gid [[thread_position_in_grid]]) {
++    if (long(gid) >= n_points) {
++        return;
++    }
++    const int W = int(n_windings);
++    const int T = int(n_t);
++    const float dr = dr_buf[0];
++    const float tn = theta[gid] / two_pi;
++    const RowWeights r = row_weights(zs[gid], min_z, zrange, int(n_z), nzm1f);
++    const int iw = int(iw_buf[gid]);
++    const float g_in = g_in_buf[gid];
++    const float g_out = g_out_buf[gid];
++    device atomic_float* acc = (device atomic_float*)g_logits;
++
++    const float g_io = g_in + g_out;
++    // winding_zero_radii = dr * theta_norm contributes to both outputs
++    float g_tn = g_io * dr;
++    float g_dr = g_io * tn;
++    float g_uy = 0.0f;
++    // gap_w feeds radii_v for every v > w (exclusive cumsum): both bracketing
++    // radii for w < iw, only the outer one for w == iw, neither past it.
++    const int w_stop = min(iw + 1, W);
++    for (int w = 0; w < w_stop; ++w) {
++        const float g_d = w < iw ? g_io : g_out;
++        if (g_d == 0.0f) {
++            continue;
++        }
++        const float idx_w = idx[w];
++        const float idx_w1 = idx[w + 1];
++        const float ux_raw = winding_ux(idx, w, tn, idx_total, tm1f);
++        const LogitSample s = sample_logit(logits, ux_raw, r, T, tm1f);
++        const float argument = softplus_bias + softplus_scale * s.logit;
++        const float ratio = gap_softplus(argument) / softplus_denominator;
++        const float sigmoid = gap_sigmoid(argument);
++        float dr_derivative;
++        float gap_logit_derivative;
++        if (HAS_TF) {
++            dr_derivative = 1.0f + tf * (ratio - 1.0f);
++            gap_logit_derivative = tf * (dr - min_gap) * sigmoid
++                * softplus_scale / softplus_denominator;
++        } else {
++            dr_derivative = ratio;
++            gap_logit_derivative = (dr - min_gap) * sigmoid
++                * softplus_scale / softplus_denominator;
++        }
++        g_dr += g_d * dr_derivative;
++        const float g_logit = g_d * gap_logit_derivative;
++        // scatter dL/dlogits into the 4 bilinear corners
++        const long base0 = long(r.y0) * long(T);
++        const long base1 = base0 + long(T);
++        atomic_fetch_add_explicit(acc + base0 + s.x0,
++                                  g_logit * (s.wx0 * r.wy0),
++                                  memory_order_relaxed);
++        if (s.x1_ok) {
++            atomic_fetch_add_explicit(acc + base0 + s.x0 + 1,
++                                      g_logit * (s.wx1 * r.wy0),
++                                      memory_order_relaxed);
++        }
++        if (r.y1_ok) {
++            atomic_fetch_add_explicit(acc + base1 + s.x0,
++                                      g_logit * (s.wx0 * r.wy1),
++                                      memory_order_relaxed);
++        }
++        if (r.y1_ok && s.x1_ok) {
++            atomic_fetch_add_explicit(acc + base1 + s.x0 + 1,
++                                      g_logit * (s.wx1 * r.wy1),
++                                      memory_order_relaxed);
++        }
++        // coordinate gradients: none outside the lattice (the border clamp)
++        // nor exactly on its last column, where MPS's eager border sample
++        // repeats that column (see gy_ok below)
++        const float gx_ok = (ux_raw >= 0.0f && ux_raw < tm1f) ? 1.0f : 0.0f;
++        const float g_ux = g_logit
++            * ((s.v_ne - s.v_nw) * r.wy0 + (s.v_se - s.v_sw) * r.wy1) * gx_ok;
++        const float g_coord = g_ux * (tm1f / 2.0f) * 2.0f / idx_total;
++        g_tn += g_coord * (idx_w1 - idx_w);
++        g_uy += g_logit * ((s.v_sw - s.v_nw) * s.wx0 + (s.v_se - s.v_ne) * s.wx1);
++    }
++    // z has no gradient outside the lattice (the border clamp) nor exactly on
++    // its last row: there MPS's eager path (gathers that repeat the last row:
++    // geom_utils.gather_grid_sample_border) is flat in z, while the missing
++    // row's zero weights here would give a slope. On the first row both take
++    // the one-sided slope into the lattice.
++    const float gy_ok = (r.uy_raw >= 0.0f && r.uy_raw < nzm1f) ? 1.0f : 0.0f;
++    g_theta_buf[gid] = g_tn / two_pi;
++    g_z_buf[gid] = g_uy * gy_ok * (nzm1f / 2.0f) * 2.0f / zrange;
++    g_dr_buf[gid] = g_dr;
++}
++
++template [[host_name("gap_fwd_bracket")]] kernel void gap_fwd<false, false>(
++    device const float*, device const float*, device long*, device const float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++template [[host_name("gap_fwd_bracket_tf")]] kernel void gap_fwd<false, true>(
++    device const float*, device const float*, device long*, device const float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++template [[host_name("gap_fwd_search")]] kernel void gap_fwd<true, false>(
++    device const float*, device const float*, device long*, device const float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++template [[host_name("gap_fwd_search_tf")]] kernel void gap_fwd<true, true>(
++    device const float*, device const float*, device long*, device const float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++template [[host_name("gap_bwd")]] kernel void gap_bwd<false>(
++    device const float*, device const float*, device const long*,
++    device const float*, device const float*, device float*, device float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++template [[host_name("gap_bwd_tf")]] kernel void gap_bwd<true>(
++    device const float*, device const float*, device const long*,
++    device const float*, device const float*, device float*, device float*,
++    device float*, device float*, device const float*, device const float*,
++    device const float*, constant long&, constant long&, constant long&,
++    constant long&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&,
++    constant float&, constant float&, constant float&, constant float&, uint);
++'''
++
++
++def _lib():
++    global _LIB
++    if _LIB is None:
++        _LIB = torch.mps.compile_shader(_SOURCE)
++    return _LIB
++
++
++def gap_metal_available(*tensors):
++    if os.environ.get('FIT_SPIRAL_METAL', '1') == '0':
++        return False
++    if not torch.backends.mps.is_available():
++        return False
++    return all(
++        t.device.type == 'mps' and t.dtype == torch.float32
++        for t in tensors if t is not None
++    )
++
++
++def _consts(n, W, T, NZ, idx_total, min_z, max_z, truncate_frac, min_gap,
++            softplus_bias, softplus_denominator, softplus_scale):
++    # Python ints bind as Metal `long`, floats as `float`.
++    return (int(n), int(W), int(T), int(NZ), float(T - 1), float(NZ - 1),
++            _TWO_PI, float(idx_total), float(min_z),
++            float(max_z) - float(min_z),
++            0.0 if truncate_frac is None else float(truncate_frac),
++            float(min_gap), float(softplus_bias),
++            float(softplus_denominator), float(softplus_scale))
++
++
++class _GapRadiiMetal(torch.autograd.Function):
++    # Fused replacement for get_transformed_winding_radii + the bracketing
++    # gathers (and searchsorted, for the inverse). Differentiable in theta, z,
++    # the pinned+scaled logits, and dr_per_winding.
++
++    @staticmethod
++    def forward(ctx, theta, z, logits2d, idx, idx_total, dr, iw, target,
++                truncate_frac, min_z, max_z, min_gap, softplus_bias,
++                softplus_denominator, softplus_scale):
++        n = theta.shape[0]
++        W = idx.shape[0] - 1
++        NZ, T = logits2d.shape
++        search = target is not None
++        has_tf = truncate_frac is not None
++        r_in = torch.empty_like(theta)
++        r_out = torch.empty_like(theta)
++        if search:
++            iw = torch.empty(n, device=theta.device, dtype=torch.int64)
++        consts = _consts(n, W, T, NZ, idx_total, min_z, max_z, truncate_frac,
++                         min_gap, softplus_bias, softplus_denominator,
++                         softplus_scale)
++        if n > 0:
++            name = ('gap_fwd_search' if search else 'gap_fwd_bracket') \
++                + ('_tf' if has_tf else '')
++            getattr(_lib(), name)(
++                theta, z, iw, target if search else theta, r_in, r_out,
++                logits2d, idx, dr, *consts, threads=n, group_size=_GROUP)
++        ctx.save_for_backward(theta, z, logits2d, idx, dr, iw)
++        ctx.consts = consts
++        ctx.has_tf = has_tf
++        ctx.mark_non_differentiable(iw)
++        return r_in, r_out, iw
++
++    @staticmethod
++    def backward(ctx, g_in, g_out, _g_iw):
++        theta, z, logits2d, idx, dr, iw = ctx.saved_tensors
++        n = theta.shape[0]
++        if g_in is None:
++            g_in = torch.zeros_like(theta)
++        if g_out is None:
++            g_out = torch.zeros_like(theta)
++        g_theta = torch.empty_like(theta)
++        g_z = torch.empty_like(theta)
++        g_dr_partial = torch.empty_like(theta)
++        g_logits = torch.zeros_like(logits2d)
++        if n > 0:
++            getattr(_lib(), 'gap_bwd_tf' if ctx.has_tf else 'gap_bwd')(
++                theta, z, iw, g_in.contiguous(), g_out.contiguous(),
++                g_theta, g_z, g_dr_partial, g_logits, logits2d, idx, dr,
++                *ctx.consts, threads=n, group_size=_GROUP)
++        g_dr = g_dr_partial.sum().reshape(dr.shape)
++        return (g_theta, g_z, g_logits, None, None, g_dr, None, None,
++                None, None, None, None, None, None, None)
++
++
++def gap_bracketing_radii(theta, z, pinned_scaled_logits, idx, idx_total, dr,
++                         inner_winding_clipped, truncate_frac, min_z, max_z,
++                         min_gap, softplus_bias, softplus_denominator,
++                         softplus_scale):
++    # _call path: the bracketing winding index is already known.
++    shape = theta.shape
++    r_in, r_out, _ = _GapRadiiMetal.apply(
++        theta.reshape(-1).contiguous(), z.reshape(-1).contiguous(),
++        pinned_scaled_logits.reshape(pinned_scaled_logits.shape[-2:]).contiguous(),
++        idx, idx_total, dr.contiguous(),
++        inner_winding_clipped.reshape(-1).contiguous(), None,
++        truncate_frac, min_z, max_z, min_gap, softplus_bias,
++        softplus_denominator, softplus_scale)
++    return r_in.view(shape), r_out.view(shape)
++
++
++def gap_search_radii(theta, z, pinned_scaled_logits, idx, idx_total, dr,
++                     transformed_radius, truncate_frac, min_z, max_z,
++                     min_gap, softplus_bias, softplus_denominator,
++                     softplus_scale):
++    # _inverse path: searchsorted over the (increasing) transformed radii is
++    # folded into the winding walk.
++    shape = theta.shape
++    r_in, r_out, iw = _GapRadiiMetal.apply(
++        theta.reshape(-1).contiguous(), z.reshape(-1).contiguous(),
++        pinned_scaled_logits.reshape(pinned_scaled_logits.shape[-2:]).contiguous(),
++        idx, idx_total, dr.contiguous(), None,
++        transformed_radius.reshape(-1).contiguous(),
++        truncate_frac, min_z, max_z, min_gap, softplus_bias,
++        softplus_denominator, softplus_scale)
++    return r_in.view(shape), r_out.view(shape), iw.view(shape)
+diff --git a/spiral-fitting/spiral_runtime.py b/spiral-fitting/spiral_runtime.py
+index 1f263b2f3..78ef7c049 100644
+--- a/spiral-fitting/spiral_runtime.py
++++ b/spiral-fitting/spiral_runtime.py
+@@ -29,7 +29,8 @@ from fit_session import (AUTOSAVE_CHECKPOINT_NAME, AUTOSAVE_INTERVAL_ITERATIONS,
+                          SpiralRunConfig, run_mutable_config,
+                          write_autosave_metadata)
+ from checkpoint_migrations import tolerate_config
+-from config import Config, FitConfig, filter_known_config_keys
++from config import (Config, FitConfig, checkpoint_owned_config,
++                    filter_known_config_keys)
+ from spiral_progress import NullProgressReporter, ProgressReporter
+ 
+ 
+@@ -1301,6 +1302,9 @@ class InteractiveFitSession:
+             return
+         self._pending_checkpoint = None
+         path, checkpoint = pending
++        # The values the loaded checkpoint decides from now on (its flow
++        # interpolant), whatever the session's configuration said.
++        owned = checkpoint_owned_config(checkpoint)
+         try:
+             self._progress_reporter().begin(
+                 "loading", "Restoring model and optimizer",
+@@ -1325,6 +1329,10 @@ class InteractiveFitSession:
+             self._run_start_completed = completed
+             self._latest_metrics = {}
+             self.input_manifest["checkpoint"] = path
++            # Report what the fit now integrates, so a client that adopts
++            # this session rebuilds it with the checkpoint's values.
++            if getattr(self, "_applied_config", None) is not None:
++                self._applied_config.update(owned)
+             self._config_revision += 1
+             revision = self._config_revision
+             self._transition_locked(
+diff --git a/spiral-fitting/spiral_service.py b/spiral-fitting/spiral_service.py
+index 2360d23b4..e4786494a 100644
+--- a/spiral-fitting/spiral_service.py
++++ b/spiral-fitting/spiral_service.py
+@@ -92,8 +92,9 @@ from fit_session import (API_VERSION, FIT_INPUT_CATALOG,
+                          parse_session_request,
+                          validate_session_request, write_project_umbilicus)
+ from lasagna_source import load_lasagna_source, write_lasagna_source
+-from config import (CHECKPOINT_MODEL_SHAPE_KEYS, Config, describe_catalog,
+-                    filter_known_config_keys, rebuild_stage)
++from config import (CHECKPOINT_MODEL_SHAPE_KEYS, CHECKPOINT_OWNED_CONFIG_KEYS,
++                    Config, describe_catalog, filter_known_config_keys,
++                    rebuild_stage)
+ from service_http import (ApiError, TRANSFER_CHUNK_BYTES,
+                           is_safe_relative_name)
+ from service_artifacts import ArtifactRegistry
+@@ -3153,6 +3154,15 @@ class ServiceState:
+                 paths = dict(self.session_request.get("paths") or {})
+                 paths["checkpoint"] = path
+                 self.session_request = {**self.session_request, "paths": paths}
++                # The loaded checkpoint decides these from now on (its flow
++                # interpolant), so the request a rebuild resumes it from must
++                # not restate the pre-load session's values over its own.
++                run = dict(self.session_request.get("run") or {})
++                if isinstance(run.get("config"), Mapping):
++                    run["config"] = {
++                        key: value for key, value in run["config"].items()
++                        if key not in CHECKPOINT_OWNED_CONFIG_KEYS}
++                    self.session_request = {**self.session_request, "run": run}
+             # Loading replaces the model state represented by this revision.
+             self.session_revision += 1
+             self.status_generation += 1
+diff --git a/spiral-fitting/tests/direct_lr_reference.py b/spiral-fitting/tests/direct_lr_reference.py
+new file mode 100644
+index 000000000..aad886473
+--- /dev/null
++++ b/spiral-fitting/tests/direct_lr_reference.py
+@@ -0,0 +1,49 @@
++"""The eager reference of the fused direct-LR RK4 integrators (flow_triton's
++TritonRK4DirectIntegrate, flow_metal's MetalRK4DirectIntegrate): trilinear
++samples at the lattice coordinates `normalised * a + b` from
++flow_triton._field_geoms (border clamp), RK4 with the kernels' stage
++arithmetic. tests/test_flow_direct_fused.py holds every backend to it;
++tests/test_flow_interpolant.py runs it in place of a kernel.
++"""
++import torch
++
++import flow_triton
++
++
++def trilinear(field, p, geom):
++    # field :: 3, Z, Y, X; p :: n, 3 normalised zyx; geom = az,bz,ay,by,ax,bx.
++    size = field.shape[1:]
++    coords = []
++    for d in range(3):
++        c = p[:, d] * geom[2 * d] + geom[2 * d + 1]
++        coords.append(c.clamp(min=0.0, max=float(size[d] - 1)))
++    lo = [c.detach().floor().clamp(max=size[d] - 2) for d, c in enumerate(coords)]
++    frac = [c - l for c, l in zip(coords, lo)]
++    lo = [l.to(torch.int64) for l in lo]
++    out = 0.0
++    for dz in (0, 1):
++        for dy in (0, 1):
++            for dx in (0, 1):
++                w = ((frac[0] if dz else 1 - frac[0])
++                     * (frac[1] if dy else 1 - frac[1])
++                     * (frac[2] if dx else 1 - frac[2]))
++                v = field[:, lo[0] + dz, lo[1] + dy, lo[2] + dx]  # 3, n
++                out = out + v.T * w[:, None]
++    return out
++
++
++def reference_integrate(y, low, high, lo_scale, hi_scale, h, n_steps,
++                         reverse):
++    geom = flow_triton._field_geoms(low, high)
++    slabs = range(low.shape[0] - 1, -1, -1) if reverse else range(low.shape[0])
++    for slab in slabs:
++        def velocity(p):
++            return (trilinear(low[slab], p, geom[:6]) * lo_scale
++                    + trilinear(high[slab], p, geom[6:]) * hi_scale)
++        for _ in range(n_steps):
++            k1 = velocity(y)
++            k2 = velocity(y + (h / 2) * k1)
++            k3 = velocity(y + (h / 2) * k2)
++            k4 = velocity(y + h * k3)
++            y = y + (h / 6) * (((k1 + 2.0 * k2) + 2.0 * k3) + k4)
++    return y
+diff --git a/spiral-fitting/tests/test_bench_metal_kernels.py b/spiral-fitting/tests/test_bench_metal_kernels.py
+new file mode 100644
+index 000000000..d262f7b88
+--- /dev/null
++++ b/spiral-fitting/tests/test_bench_metal_kernels.py
+@@ -0,0 +1,50 @@
++"""bench_metal_kernels.py runs, and reports, the path each variant names.
++
++Each worker decides its own path: an inherited FIT_SPIRAL_DIRECT_LR or
++FIT_SPIRAL_METAL must neither relabel a run (an eager flow timed as
++flow-metal) nor stop one (flow-eager refusing an explicit direct request),
++and the result names the path that actually ran.
++"""
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import torch
++
++SPIRAL_DIR = Path(__file__).resolve().parents[1]
++pytestmark = pytest.mark.skipif(
++    not torch.backends.mps.is_available(),
++    reason='the benchmark times the Metal kernels on an Apple GPU (MPS)')
++
++
++def _worker(variant, inherited):
++    environ = {key: value for key, value in os.environ.items()
++               if not key.startswith('FIT_SPIRAL_')}
++    environ.update(inherited)
++    done = subprocess.run(
++        [sys.executable, str(SPIRAL_DIR / 'bench_metal_kernels.py'), '--worker',
++         '--variant', variant, '--resolution', '12', '24', '24',
++         '--points', '2000', '--windings', '12', '--warmups', '0',
++         '--iterations', '1'],
++        cwd=SPIRAL_DIR, env=environ, capture_output=True, text=True,
++        timeout=600)
++    assert done.returncode == 0, done.stderr[-3000:]
++    return json.loads(done.stdout.strip().splitlines()[-1])
++
++
++@pytest.mark.parametrize('inherited', [
++    {}, {'FIT_SPIRAL_DIRECT_LR': '0'}, {'FIT_SPIRAL_DIRECT_LR': '1'},
++    {'FIT_SPIRAL_METAL': '0'}], ids=['clean', 'direct-0', 'direct-1', 'metal-0'])
++@pytest.mark.parametrize('variant,path', [
++    ('flow-metal', 'metal'), ('flow-eager', 'eager')])
++def test_flow_variants_run_the_path_their_label_names(variant, path, inherited):
++    assert _worker(variant, inherited)['path'] == path
++
++
++@pytest.mark.parametrize('variant,path', [
++    ('gap-metal', 'metal'), ('gap-eager', 'eager')])
++def test_gap_variants_run_the_path_their_label_names(variant, path):
++    assert _worker(variant, {'FIT_SPIRAL_METAL': '1' if path == 'eager' else '0'})['path'] == path
+diff --git a/spiral-fitting/tests/test_checkpoint_load.py b/spiral-fitting/tests/test_checkpoint_load.py
+index ef45ea941..2a93501ff 100644
+--- a/spiral-fitting/tests/test_checkpoint_load.py
++++ b/spiral-fitting/tests/test_checkpoint_load.py
+@@ -475,6 +475,38 @@ class InSessionCheckpointLoadTests(unittest.TestCase):
+         self.assertEqual(session._context.applied, [True])
+         self.assertEqual(apply_command.result["completed_iterations"], 99)
+ 
++    def test_an_in_place_load_reports_the_checkpoint_owned_config(self):
++        # The fit integrates the loaded checkpoint's flow interpolant from now
++        # on, so the configuration the session reports (and a client rebuilds
++        # from) carries the checkpoint's model_flow_field_direct_lr. The rest
++        # of the session's configuration stays the session's.
++        import checkpoint_io
++        for stored, expected in (
++                ({"model_flow_field_direct_lr": False,
++                  "optimizer_learning_rate": 1e-3}, False),
++                # Written before the key existed: nothing to report.
++                ({"optimizer_learning_rate": 1e-3}, True)):
++            with self.subTest(stored=stored):
++                checkpoint_io.load_checkpoint_cpu = (
++                    lambda path, stored=stored: {
++                        "completed_iterations": 99, "cfg": dict(stored)})
++                session = _idle_session(completed=5)
++                session._context = _FakeContext()
++                session._applied_config = {
++                    "model_flow_field_direct_lr": True,
++                    "optimizer_learning_rate": 3e-5}
++
++                self._preflight(session)
++                command = ApplyCheckpointCommand(
++                    session_generation=0, epoch=2, path="/ckpt/a.ckpt")
++                session._run_checkpoint_apply(command)
++
++                self.assertIsNone(command.error)
++                self.assertEqual(
++                    session._applied_config,
++                    {"model_flow_field_direct_lr": expected,
++                     "optimizer_learning_rate": 3e-5})
++
+     def test_a_refused_preflight_leaves_the_session_untouched(self):
+         session = _idle_session(completed=5)
+         session._context = _FakeContext(accepted=False)
+diff --git a/spiral-fitting/tests/test_flow_direct_fused.py b/spiral-fitting/tests/test_flow_direct_fused.py
+new file mode 100644
+index 000000000..32967a07c
+--- /dev/null
++++ b/spiral-fitting/tests/test_flow_direct_fused.py
+@@ -0,0 +1,138 @@
++"""The fused direct-LR RK4 kernels against an eager reference integrator.
++
++flow_triton.TritonRK4DirectIntegrate (CUDA) and flow_metal.MetalRK4DirectIntegrate
++(MPS) integrate points through every slab of a low- and a high-resolution
++lattice, sampling the low one directly, and flow_fields' eager integrator
++(_EagerDirect, every device) does where neither kernel runs. The reference
++(direct_lr_reference.py) runs the same integrator in eager PyTorch with
++autograd: trilinear samples at the lattice
++coordinates `normalised * a + b` from flow_triton._field_geoms (border clamp),
++RK4 with the kernels' stage arithmetic. Each available backend must match it:
++- the integrated points, forward and with `reverse`;
++- the field gradients accumulated into acc_lo / acc_hi;
++- the point gradients. The trilinear interpolant's derivative jumps across
++  lattice planes, so a stage point whose float32 rounding lands on the other
++  side of a plane can legitimately change its point's gradient. A handful of
++  such points is allowed; everything else must match tightly.
++
++A geometry test checks the direct sample against the upsampled field
++(F.interpolate, then grid_sample) on high-resolution lattice nodes, where the
++two interpolants agree by construction.
++"""
++import pytest
++import torch
++import torch.nn.functional as F
++
++import flow_fields
++import flow_metal
++import flow_triton
++from direct_lr_reference import reference_integrate, trilinear
++
++
++def _backends():
++    # The eager integrator (direct sampling where no fused kernel runs) is
++    # held to the same contract, on the CPU.
++    backends = [('cpu', None, flow_fields._EagerDirect)]
++    if flow_triton._HAS_TRITON and torch.cuda.is_available():
++        backends.append(('cuda', 'FIT_SPIRAL_TRITON', flow_triton))
++    if torch.backends.mps.is_available():
++        backends.append(('mps', 'FIT_SPIRAL_METAL', flow_metal))
++    return backends
++
++
++BACKENDS = _backends()
++LOW = (2, 3, 5, 6, 7)       # slabs, 3, Zl, Yl, Xl
++HIGH = (2, 3, 17, 19, 23)   # slabs, 3, Z, Y, X (ratios are not integers)
++
++
++def _case(n=4096, seed=7):
++    gen = torch.Generator().manual_seed(seed)
++    low = torch.randn(LOW, generator=gen) * 0.05
++    high = torch.randn(HIGH, generator=gen) * 0.02
++    y0 = torch.rand(n, 3, generator=gen) * 1.1 - 0.05   # some outside [0, 1]
++    grad = torch.randn(n, 3, generator=gen)
++    return low, high, y0, grad
++
++
++def _run_fused(module, device, reverse, n_steps, scales):
++    low, high, y0, grad = _case()
++    low, high = low.to(device), high.to(device)
++    acc_lo, acc_hi = torch.zeros_like(low), torch.zeros_like(high)
++    y = y0.to(device).requires_grad_(True)
++    out = module.rk4_direct_integrate(
++        y, low, high, scales[0], scales[1], acc_lo, acc_hi, 1.0 / n_steps,
++        n_steps, reverse)
++    out.backward(grad.to(device))
++    no_grad = module.rk4_direct_integrate(
++        y0.to(device), low, high, scales[0], scales[1], None, None,
++        1.0 / n_steps, n_steps, reverse)
++    return {'out': out.detach().cpu(), 'no_grad': no_grad.cpu(),
++            'grad_points': y.grad.cpu(), 'acc_lo': acc_lo.cpu(),
++            'acc_hi': acc_hi.cpu()}
++
++
++def _run_reference(reverse, n_steps, scales):
++    low, high, y0, grad = _case()
++    low = low.requires_grad_(True)
++    high = high.requires_grad_(True)
++    y = y0.clone().requires_grad_(True)
++    out = reference_integrate(y, low, high, scales[0], scales[1],
++                               1.0 / n_steps, n_steps, reverse)
++    out.backward(grad)
++    # The kernels accumulate unscaled field gradients.
++    return {'out': out.detach(), 'grad_points': y.grad,
++            'acc_lo': low.grad / scales[0], 'acc_hi': high.grad / scales[1]}
++
++
++@pytest.mark.parametrize('scales', [(1.0, 1.0), (0.7, 1.3)])
++@pytest.mark.parametrize('n_steps', [1, 3])
++@pytest.mark.parametrize('reverse', [False, True])
++@pytest.mark.parametrize('device,switch,module', BACKENDS,
++                         ids=[b[0] for b in BACKENDS])
++def test_fused_direct_rk4_matches_reference(device, switch, module, reverse,
++                                            n_steps, scales):
++    ref = _run_reference(reverse, n_steps, scales)
++    fused = _run_fused(module, device, reverse, n_steps, scales)
++
++    torch.testing.assert_close(fused['out'], ref['out'], rtol=0, atol=2e-6)
++    torch.testing.assert_close(fused['no_grad'], fused['out'], rtol=0, atol=0)
++    for key in ('acc_lo', 'acc_hi'):
++        scale = float(ref[key].abs().max())
++        torch.testing.assert_close(
++            fused[key], ref[key], rtol=0, atol=2e-5 * scale)
++
++    diff = (fused['grad_points'] - ref['grad_points']).abs().max(dim=-1).values
++    tol = 1e-4 * float(ref['grad_points'].abs().max())
++    outliers = int((diff > tol).sum())
++    assert outliers <= 8, f'{outliers} points with point-gradient error above {tol:.3g}'
++
++
++@pytest.mark.parametrize('device,switch,module', BACKENDS,
++                         ids=[b[0] for b in BACKENDS])
++def test_fused_direct_rk4_accepts_no_points(device, switch, module):
++    low, high, _, _ = _case()
++    low, high = low.to(device), high.to(device)
++    y = torch.zeros(0, 3, device=device, requires_grad=True)
++    out = module.rk4_direct_integrate(
++        y, low, high, 1.0, 1.0, torch.zeros_like(low), torch.zeros_like(high),
++        0.5, 2, False)
++    out.backward(torch.zeros_like(out))
++    assert out.shape == (0, 3)
++    assert y.grad.shape == (0, 3)
++
++
++def test_direct_sample_matches_upsampled_field_on_high_res_nodes():
++    # Direct sampling composes F.interpolate(align_corners=False)'s
++    # source-index map with grid_sample(align_corners=True), so on HR lattice
++    # nodes it equals sampling the upsampled LR field.
++    low, high, _, _ = _case()
++    low, high = low.double(), high.double()
++    geom = flow_triton._field_geoms(low, high)
++    Z, Y, X = HIGH[2:]
++    axes = [torch.arange(n, dtype=torch.float64) / (n - 1) for n in (Z, Y, X)]
++    grid = torch.stack(torch.meshgrid(*axes, indexing='ij'), dim=-1).reshape(-1, 3)
++    upsampled = F.interpolate(low, size=(Z, Y, X), mode='trilinear')
++    for slab in range(LOW[0]):
++        direct = trilinear(low[slab], grid, geom[:6])
++        reference = flow_fields.sample_field(grid, upsampled[slab])
++        torch.testing.assert_close(direct, reference, rtol=0, atol=1e-12)
+diff --git a/spiral-fitting/tests/test_flow_interpolant.py b/spiral-fitting/tests/test_flow_interpolant.py
+new file mode 100644
+index 000000000..bbbd05abb
+--- /dev/null
++++ b/spiral-fitting/tests/test_flow_interpolant.py
+@@ -0,0 +1,807 @@
++"""Which interpolant a Cartesian flow field integrates, and how fits keep it.
++
++model_flow_field_direct_lr (on by default) asks the Cartesian field to sample
++its coarse lattice directly at each point instead of upsampling it to the fine
++lattice every step. Only the fused kernels sample directly (Triton on CUDA,
++Metal on MPS). Elsewhere, and for lattices a kernel cannot take, a fresh fit
++integrates the upsampled field. For the same parameters the two interpolants
++place different surfaces, so:
++
++- a checkpoint records the interpolant its fit integrated
++  (``flow_field_interpolant``). An older checkpoint maps to what main
++  integrated where it was written: an MPS one (it carries
++  ``torch_mps_rng_state``) or a CPU one to the upsampled field, a CUDA one to
++  direct sampling;
++- startup resume, in-session load, model-stage rebuilds, the flattener and
++  vesuvius' infer_winding_volume keep that interpolant. They integrate a
++  direct one eagerly where no fused kernel runs. It changes only when asked
++  (FIT_SPIRAL_DIRECT_LR, or a model_flow_field_direct_lr set otherwise than
++  the checkpoint's), and the change is logged;
++- the model-state digest (stamped into checkpoints, previews and commits,
++  and keying preview reuse) names the interpolant, so it equals no digest
++  written before, when one digest covered both surfaces;
++- a lattice with a single cell along any axis (the documented 100-slice
++  window with no z margin has one coarse z cell) reaches neither fused
++  kernel: it falls back to the upsampled field, in training and export,
++  unless FIT_SPIRAL_DIRECT_LR=1 asks for direct sampling, which is then
++  integrated eagerly and names the shape.
++
++The Metal dispatch is checked on any machine. The ``simulated_metal`` fixture
++makes flow_metal accept CPU float32 lattices and run the kernels' arithmetic
++in eager PyTorch (direct_lr_reference, which test_flow_direct_fused holds the
++real kernels to), after the kernels' own launch-time shape check.
++The ``mps`` tests repeat the dispatch checks on a real Apple GPU.
++"""
++import json
++import math
++import os
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++import checkpoint_io  # noqa: E402
++import fit_spiral  # noqa: E402
++import flatten_spiral_checkpoint  # noqa: E402
++import flow_fields  # noqa: E402
++import flow_metal  # noqa: E402
++import flow_triton  # noqa: E402
++import spiral_runtime  # noqa: E402
++from config import CHECKPOINT_OWNED_CONFIG_KEYS, Config  # noqa: E402
++from flow_fields import CartesianFlowField  # noqa: E402
++from direct_lr_reference import reference_integrate  # noqa: E402
++from transforms import SpiralAndTransform  # noqa: E402
++
++MPS = torch.backends.mps.is_available()
++needs_mps = pytest.mark.skipif(not MPS, reason='needs an Apple GPU (MPS)')
++
++Z_SPAN = 192   # 12 fine (16-voxel) cells per axis, 2 coarse ones at scale 6
++RADIUS = 96
++# One surface, in spiral-space voxels: float32 rounding of two summation
++# orders (the eager direct integrator against the reference it is checked
++# by) stays below 1e-4, two orders under what separates the interpolants here.
++SAME = {'rtol': 0, 'atol': 1e-4}
++# Metal on MPS against the eager integrator on the CPU: float32 with FMA
++# contraction and another summation order through 3 RK4 steps of 2 slabs, about
++# 2e-6 of the 192-voxel flow domain, as test_flow_direct_fused allows the
++# kernels against the reference.
++ACROSS_DEVICES = {'rtol': 0, 'atol': 1e-3}
++
++
++# --------------------------------------------------------------------------
++# Metal's dispatch on the CPU
++# --------------------------------------------------------------------------
++
++def _cpu_metal_available(*tensors):
++    if os.environ.get('FIT_SPIRAL_METAL', '1') == '0':
++        return False
++    return all(t.device.type == 'cpu' and t.dtype == torch.float32
++               for t in tensors if t is not None)
++
++
++class _ReferenceDirect(torch.autograd.Function):
++    # rk4_direct_integrate's contract on the eager reference: field
++    # gradients go, unscaled, into the caller's accumulators.
++
++    @staticmethod
++    def forward(ctx, y0, low, high, lo_scale, hi_scale, acc_lo, acc_hi, h,
++                n_steps, reverse):
++        ctx.save_for_backward(y0, low, high)
++        ctx.args = (lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps, reverse)
++        with torch.no_grad():
++            return reference_integrate(y0, low, high, lo_scale, hi_scale, h,
++                                        n_steps, reverse)
++
++    @staticmethod
++    def backward(ctx, grad):
++        y0, low, high = ctx.saved_tensors
++        lo_scale, hi_scale, acc_lo, acc_hi, h, n_steps, reverse = ctx.args
++        with torch.enable_grad():
++            leaves = [t.detach().requires_grad_(True) for t in (y0, low, high)]
++            out = reference_integrate(*leaves, lo_scale, hi_scale, h, n_steps,
++                                       reverse)
++            g_y, g_lo, g_hi = torch.autograd.grad(out, leaves, grad)
++        if acc_lo is not None:
++            acc_lo.add_(g_lo / lo_scale)
++            acc_hi.add_(g_hi / hi_scale)
++        return (g_y,) + (None,) * 9
++
++
++def _simulated_direct_integrate(y0, low, high, lo_scale, hi_scale, acc_lo,
++                                acc_hi, h, n_steps, reverse=False):
++    # The kernels' own launch check first: it refuses lattices they cannot take.
++    flow_metal._params(y0.shape[0], low, high, lo_scale, hi_scale, h, n_steps)
++    if torch.is_grad_enabled() and y0.requires_grad:
++        return _ReferenceDirect.apply(y0, low, high, lo_scale, hi_scale,
++                                      acc_lo, acc_hi, h, n_steps, reverse)
++    with torch.no_grad():
++        return reference_integrate(y0, low, high, lo_scale, hi_scale, h,
++                                    n_steps, reverse)
++
++
++@pytest.fixture
++def simulated_metal(monkeypatch):
++    monkeypatch.delenv('FIT_SPIRAL_DIRECT_LR', raising=False)
++    monkeypatch.delenv('FIT_SPIRAL_METAL', raising=False)
++    monkeypatch.setattr(flow_metal, 'rk4_metal_available', _cpu_metal_available)
++    monkeypatch.setattr(flow_metal, 'rk4_direct_integrate',
++                        _simulated_direct_integrate)
++
++
++@pytest.fixture
++def no_overrides(monkeypatch):
++    monkeypatch.delenv('FIT_SPIRAL_DIRECT_LR', raising=False)
++    monkeypatch.delenv('FIT_SPIRAL_METAL', raising=False)
++
++
++# --------------------------------------------------------------------------
++# A small fitted model and its checkpoints
++# --------------------------------------------------------------------------
++
++def _config(**overrides):
++    cfg = Config().as_dict()
++    cfg.update(model_flow_field_type='cartesian',
++               model_flow_field_direct_lr=True,
++               model_gap_expander_num_windings=10,
++               model_gap_expander_capacity_windings=10,
++               model_flow_bounds_radius=RADIUS,
++               model_flow_bounds_z_margin=0)
++    cfg.update(overrides)
++    return cfg
++
++
++def _model(cfg, z_begin=0, z_end=Z_SPAN, seed=23, device='cpu'):
++    margin = int(cfg['model_flow_bounds_z_margin'])
++    radius = int(cfg['model_flow_bounds_radius'])
++    zs = torch.arange(z_begin, z_end, dtype=torch.float32)
++    umbilicus = torch.stack(
++        [zs, torch.full_like(zs, 3.0), torch.full_like(zs, -2.0)], dim=-1)
++    model = SpiralAndTransform(
++        flow_integration_steps=int(cfg['model_num_flow_integration_steps']),
++        flow_integration_solver=str(cfg['model_flow_integration_solver']),
++        flow_min_corner_zyx=torch.tensor([z_begin - margin, -radius, -radius],
++                                         device=device),
++        flow_max_corner_zyx=torch.tensor([z_end + margin, radius, radius],
++                                         device=device),
++        umbilicus_zyx=umbilicus.to(device),
++        config=cfg, spiral_outward_sense='CW').to(device)
++    generator = torch.Generator().manual_seed(seed)
++    with torch.no_grad():
++        for parameter in model.parameters():
++            if parameter.numel() > 1:
++                parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.01)
++        # Coarse-lattice detail, which the two interpolants place differently.
++        coarse = model.flow_field.flows[0]
++        coarse.copy_(torch.randn(coarse.shape, generator=generator) * 0.05)
++    return model
++
++
++def _like(cfg, state, **kwargs):
++    model = _model(cfg, **kwargs)
++    model.load_state_dict(state)
++    return model
++
++
++def _points(n=257, z_begin=0, z_end=Z_SPAN, seed=5):
++    generator = torch.Generator().manual_seed(seed)
++    z = torch.rand(n, generator=generator) * (z_end - z_begin - 8) + z_begin + 4
++    theta = torch.rand(n, generator=generator) * (2 * math.pi)
++    radius = torch.rand(n, generator=generator) * 60 + 20
++    return torch.stack([z, 3.0 + torch.sin(theta) * radius,
++                        -2.0 + torch.cos(theta) * radius], dim=-1)
++
++
++def _surface(model, points):
++    device = next(model.parameters()).device
++    with torch.no_grad():
++        return model.get_slice_to_spiral_transform()(points.to(device)).cpu()
++
++
++def _references(state, points):
++    """The surfaces `state` places under each interpolant, without pinning:
++    upsampled from a config that does not ask for direct sampling, direct from
++    one that does, where a fused (here simulated) kernel runs."""
++    upsampled = _surface(_like(_config(model_flow_field_direct_lr=False), state), points)
++    direct = _surface(_like(_config(), state), points)
++    # The two interpolants place these parameters measurably apart.
++    assert float((direct - upsampled).abs().max()) > 1e-2
++    return upsampled, direct
++
++
++def _umbilicus_file(tmp_path, z_begin=0, z_end=Z_SPAN):
++    path = tmp_path / 'umbilicus.json'
++    path.write_text(json.dumps({'control_points': [
++        {'z': z_begin, 'y': 3.0, 'x': -2.0}, {'z': z_end, 'y': 3.0, 'x': -2.0}]}))
++    return path
++
++
++def _legacy(state, cfg, *, mps=False, cuda=False):
++    """A checkpoint as main wrote it: no recorded interpolant; an MPS fit adds
++    its RNG state, and a CUDA machine one state per device."""
++    payload = {'schema_version': 2, 'cfg': dict(cfg),
++               'spiral_and_transform': state, 'z_begin': 0, 'z_end': Z_SPAN,
++               'spiral_outward_sense': 'CW',
++               'torch_cuda_rng_states': ([torch.zeros(16, dtype=torch.uint8)]
++                                         if cuda else [])}
++    if mps:
++        payload['torch_mps_rng_state'] = torch.zeros(16, dtype=torch.uint8)
++    return payload
++
++
++def _flattened(checkpoint, tmp_path):
++    # The flattener's model loader (its export runs this model).
++    config = flatten_spiral_checkpoint._checkpoint_config(checkpoint)
++    return flatten_spiral_checkpoint._build_model(
++        checkpoint, config, _umbilicus_file(tmp_path), torch.device('cpu'))
++
++
++class _Fit(fit_spiral.FitContext):
++    """A FitContext holding a real model, optimiser and schedule, and nothing
++    else: enough to write a checkpoint and to load one in session."""
++
++    def __init__(self, model, cfg):  # noqa: D107 - skips FitContext.__init__
++        self.config = {**cfg, 'z_begin': 0, 'z_end': Z_SPAN}
++        self.spiral_and_transform = model
++        self.gap_expander_params = [model.gap_expander_params.logits]
++        self.optimiser = torch.optim.AdamW(model.parameters(), lr=1e-4)
++        self.lr_scheduler = torch.optim.lr_scheduler.ExponentialLR(
++            self.optimiser, gamma=0.5)
++        self.start_iteration = 0
++        self.device = torch.device('cpu')
++        self.model_z_begin, self.model_z_end = 0, Z_SPAN
++        self.lasagna_scale = None
++        self.lasagna_source = None
++        self.base_shape_zyx = None
++        self.winding_inference = None
++        self.spiral_outward_sense = 'CW'
++        self.z_direction_is_top_to_bottom = False
++        self.interactive_driver = None
++        self.paths = SimpleNamespace(volume_uuid=None)
++        self.winding_model_mode = False
++
++    def _checkpoint_input_manifest(self):
++        return {}
++
++
++# --------------------------------------------------------------------------
++# Checkpoint identity: reconstruction keeps the interpolant a fit integrated
++# --------------------------------------------------------------------------
++
++@pytest.mark.parametrize('origin,expected', [
++    ('mps', 'upsampled'), ('cpu', 'upsampled'), ('cuda', 'direct')])
++def test_the_flattener_integrates_a_legacy_checkpoints_interpolant(
++        simulated_metal, tmp_path, origin, expected):
++    # Main fitted model_flow_field_direct_lr directly only on CUDA (Triton);
++    # an MPS or CPU fit integrated the upsampled field. The flattener runs on
++    # an Apple GPU here (simulated), where Metal samples directly.
++    fitted = _model(_config())
++    points = _points()
++    references = dict(zip(('upsampled', 'direct'),
++                          _references(fitted.state_dict(), points)))
++    checkpoint = _legacy(fitted.state_dict(), _config(),
++                         mps=origin == 'mps', cuda=origin == 'cuda')
++    torch.testing.assert_close(_surface(_flattened(checkpoint, tmp_path), points),
++                               references[expected], **SAME)
++
++
++def test_a_legacy_cuda_checkpoint_keeps_direct_sampling_without_a_fused_kernel(
++        no_overrides, tmp_path):
++    # On the CPU no fused kernel runs; a checkpoint fitted with direct
++    # sampling is integrated eagerly instead of on the upsampled field.
++    fitted = _model(_config())
++    points = _points()
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setattr(flow_metal, 'rk4_metal_available', _cpu_metal_available)
++        patch.setattr(flow_metal, 'rk4_direct_integrate',
++                      _simulated_direct_integrate)
++        _, direct = _references(fitted.state_dict(), points)
++    rebuilt = _flattened(_legacy(fitted.state_dict(), _config(), cuda=True), tmp_path)
++    torch.testing.assert_close(_surface(rebuilt, points), direct, **SAME)
++
++
++def test_a_checkpoint_saved_with_metal_off_keeps_its_field_with_metal_on(
++        simulated_metal, monkeypatch, tmp_path):
++    # The reviewer's case: the same checkpoint saved where no kernel ran
++    # (FIT_SPIRAL_METAL=0), then reconstructed with Metal on.
++    cfg = _config()
++    fitted = _model(cfg)
++    points = _points()
++    monkeypatch.setenv('FIT_SPIRAL_METAL', '0')
++    integrated = _surface(fitted, points)
++    off = _Fit(fitted, cfg)._checkpoint_payload(5)
++    monkeypatch.delenv('FIT_SPIRAL_METAL')
++    on = _Fit(fitted, cfg)._checkpoint_payload(5)
++
++    torch.testing.assert_close(_surface(_flattened(off, tmp_path), points),
++                               integrated, **SAME)
++    # Identical parameters, different surfaces: different digests, so a
++    # preview of one is never re-shown for the other.
++    assert off['model_state_sha256'] != on['model_state_sha256']
++    assert off['flow_field_interpolant'] == 'upsampled'
++    assert on['flow_field_interpolant'] == 'direct_lr'
++
++
++def test_an_in_session_load_integrates_the_checkpoints_interpolant(simulated_metal):
++    cfg = _config()
++    fitted = _model(cfg)
++    points = _points()
++    upsampled, _ = _references(fitted.state_dict(), points)
++    session = _Fit(_model(cfg, seed=99), cfg)   # a fresh session: Metal, direct
++    checkpoint = session._checkpoint_payload(7)
++    checkpoint.pop('flow_field_interpolant', None)
++    checkpoint.update(spiral_and_transform=fitted.state_dict(),
++                      torch_mps_rng_state=torch.zeros(16, dtype=torch.uint8))
++
++    session.apply_checkpoint(checkpoint)
++
++    torch.testing.assert_close(_surface(session.spiral_and_transform, points),
++                               upsampled, **SAME)
++    assert session._checkpoint_payload(8)['flow_field_interpolant'] == 'upsampled'
++    assert session.model_state_digest() == checkpoint_io.model_state_sha256(
++        fitted.state_dict(), (), 0, Z_SPAN, flow_interpolant='upsampled')
++
++
++def test_a_startup_resume_integrates_the_checkpoints_interpolant(
++        simulated_metal, cpu, store_path, tmp_path):
++    # The command line's resume, through the real model build on the CPU.
++    pytest.importorskip('vc_object_store')
++    from test_object_store_startup import _context
++    trained = _context(store_path, tmp_path)
++    trained.load_host_inputs()
++    trained.build_device_state()
++    model = trained.spiral_and_transform
++    with torch.no_grad():
++        coarse = model.flow_field.flows[0]
++        coarse.copy_(torch.randn(coarse.shape, generator=torch.Generator().manual_seed(3)) * 0.05)
++    checkpoint = trained._checkpoint_payload(1)
++    checkpoint.pop('flow_field_interpolant', None)       # as main wrote it on MPS
++    checkpoint['torch_mps_rng_state'] = torch.zeros(16, dtype=torch.uint8)
++    path = tmp_path / 'legacy_mps.ckpt'
++    torch.save(checkpoint, path)
++    points = _points(z_begin=8, z_end=56)
++    with pytest.MonkeyPatch.context() as patch:
++        patch.setenv('FIT_SPIRAL_METAL', '0')
++        upsampled = _surface(model, points)
++
++    resumed = _context(store_path, tmp_path, resume_path=str(path))
++    resumed.load_host_inputs()
++    resumed.build_device_state()
++
++    assert resumed.start_iteration == 1
++    torch.testing.assert_close(_surface(resumed.spiral_and_transform, points),
++                               upsampled, **SAME)
++
++
++# --------------------------------------------------------------------------
++# Switching, logging, and the digest
++# --------------------------------------------------------------------------
++
++def test_only_fit_spiral_direct_lr_switches_a_checkpoints_interpolant(
++        simulated_metal, monkeypatch, tmp_path, capsys):
++    fitted = _model(_config())
++    points = _points()
++    upsampled, direct = _references(fitted.state_dict(), points)
++    legacy = _legacy(fitted.state_dict(), _config(), mps=True)
++    capsys.readouterr()
++    monkeypatch.setenv('FIT_SPIRAL_DIRECT_LR', '1')
++    switched = _flattened(legacy, tmp_path)
++    torch.testing.assert_close(_surface(switched, points), direct, **SAME)
++    out = capsys.readouterr().out
++    assert 'FIT_SPIRAL_DIRECT_LR=1' in out and 'upsampled' in out
++    assert switched.flow_interpolant() == 'direct_lr'
++    # A fit run with FIT_SPIRAL_DIRECT_LR=0 records the upsampled field, and
++    # its checkpoint keeps it once the override is gone.
++    monkeypatch.setenv('FIT_SPIRAL_DIRECT_LR', '0')
++    recorded = _Fit(fitted, _config())._checkpoint_payload(5)
++    monkeypatch.delenv('FIT_SPIRAL_DIRECT_LR')
++    assert recorded['flow_field_interpolant'] == 'upsampled'
++    torch.testing.assert_close(_surface(_flattened(recorded, tmp_path), points),
++                               upsampled, **SAME)
++
++
++def test_a_fresh_field_reports_the_interpolant_it_integrates(simulated_metal, monkeypatch):
++    field = _model(_config()).flow_field
++    assert field.effective_interpolant() == 'direct_lr'
++    monkeypatch.setenv('FIT_SPIRAL_METAL', '0')
++    assert field.effective_interpolant() == 'upsampled'
++    monkeypatch.delenv('FIT_SPIRAL_METAL')
++    monkeypatch.setenv('FIT_SPIRAL_DIRECT_LR', '0')
++    assert field.effective_interpolant() == 'upsampled'
++    monkeypatch.delenv('FIT_SPIRAL_DIRECT_LR')
++    assert _model(_config(model_flow_field_direct_lr=False)).flow_field \
++        .effective_interpolant() == 'upsampled'
++    # Field types with a single interpolant record none.
++    assert _model(_config(model_flow_field_type='cylindrical')).flow_interpolant() is None
++
++
++def test_the_digest_names_either_interpolant():
++    # Before the interpolant was recorded, one digest covered both surfaces of
++    # the same parameters: CUDA stamped it on directly sampled ones, MPS and
++    # the CPU on upsampled ones. A digest naming either interpolant therefore
++    # equals no older one.
++    state = _model(_config()).state_dict()
++    unrecorded = checkpoint_io.model_state_sha256(state, (), 0, Z_SPAN)
++    direct = checkpoint_io.model_state_sha256(
++        state, (), 0, Z_SPAN, flow_interpolant='direct_lr')
++    upsampled = checkpoint_io.model_state_sha256(
++        state, (), 0, Z_SPAN, flow_interpolant='upsampled')
++    assert len({unrecorded, direct, upsampled}) == 3
++
++
++def test_a_cuda_checkpoint_loaded_on_the_cpu_is_never_main_s_surface_digest(no_overrides):
++    # The reviewer's case: main loaded a CUDA checkpoint in session on the
++    # CPU, integrated the upsampled field and reported the unrecorded digest
++    # (which its published previews and commits carry). This session
++    # integrates the checkpoint's direct sampling, another surface, so it must
++    # report another digest.
++    cfg = _config()
++    fitted = _model(cfg)
++    session = _Fit(_model(cfg, seed=99), cfg)
++    checkpoint = session._checkpoint_payload(7)
++    checkpoint.pop('flow_field_interpolant', None)
++    checkpoint.update(spiral_and_transform=fitted.state_dict(),
++                      torch_cuda_rng_states=[torch.zeros(16, dtype=torch.uint8)])
++    mains = checkpoint_io.model_state_sha256(fitted.state_dict(), (), 0, Z_SPAN)
++
++    session.apply_checkpoint(checkpoint)
++
++    assert session.spiral_and_transform.flow_interpolant() == 'direct_lr'
++    assert session.model_state_digest() != mains
++
++
++def test_an_unknown_recorded_interpolant_is_refused():
++    with pytest.raises(ValueError, match='unknown flow interpolant'):
++        checkpoint_io.checkpoint_flow_interpolant(
++            {'cfg': _config(), 'flow_field_interpolant': 'bicubic'})
++
++
++def test_a_changed_direct_lr_setting_decides_only_a_resume(simulated_metal, capsys):
++    cfg = _config()
++    fitted = _model(cfg)
++    points = _points()
++    upsampled, direct = _references(fitted.state_dict(), points)
++    checkpoint = _Fit(fitted, cfg)._checkpoint_payload(7)
++    assert checkpoint['flow_field_interpolant'] == 'direct_lr'
++    off = _config(model_flow_field_direct_lr=False)
++    session = _Fit(_model(off, seed=99), off)
++
++    session.apply_checkpoint(checkpoint)
++    torch.testing.assert_close(_surface(session.spiral_and_transform, points),
++                               direct, **SAME)
++
++    # The in-session load leaves the setting to the checkpoint; a resume
++    # builds its fit from its own configuration, which decides.
++    assert session.config['model_flow_field_direct_lr'] is True
++    resumed = _Fit(_model(off, seed=99), off)
++    capsys.readouterr()
++    resumed.apply_checkpoint(checkpoint, config_decides=True)
++    torch.testing.assert_close(_surface(resumed.spiral_and_transform, points),
++                               upsampled, **SAME)
++    out = capsys.readouterr().out
++    assert out.count('WARNING: checkpoint flow field: model_flow_field_direct_lr is False '
++                     'here and was True') == 1
++    assert 'the fitted surface moves' in out
++
++
++def test_a_rebuild_after_an_in_session_load_keeps_the_checkpoints_interpolant(
++        simulated_metal, tmp_path):
++    # VC3D's Rebuild Fit after a checkpoint was loaded into a resident fit
++    # resumes that checkpoint. The service merges the checkpoint's stored cfg
++    # under the request's overrides, and the rebuilt fit resumes it with
++    # config_decides. The request after the load leaves the checkpoint-owned
++    # keys out, so the checkpoint keeps its interpolant; the pre-load
++    # session's full config switched it.
++    off = _config(model_flow_field_direct_lr=False)
++    fitted = _model(off)
++    points = _points()
++    upsampled, direct = _references(fitted.state_dict(), points)
++    checkpoint = _Fit(fitted, off)._checkpoint_payload(7)
++    assert checkpoint['flow_field_interpolant'] == 'upsampled'
++    path = tmp_path / 'loaded.ckpt'
++    torch.save(checkpoint, path)
++    session = _config()   # the resident fit the checkpoint was loaded into
++    after_load = {key: value for key, value in session.items()
++                  if key not in CHECKPOINT_OWNED_CONFIG_KEYS}
++
++    for request, expected in ((after_load, upsampled), (session, direct)):
++        run = SimpleNamespace(z_begin=0, z_end=Z_SPAN, config=request)
++        config, _, overrides = spiral_runtime.merge_session_config(
++            str(path), run, warn=lambda warning: None)
++        config.update(overrides)
++        rebuilt = _Fit(_model(config, seed=99), config)
++        rebuilt.apply_checkpoint(checkpoint_io.load_checkpoint_cpu(path),
++                                 config_decides=True)
++        torch.testing.assert_close(
++            _surface(rebuilt.spiral_and_transform, points), expected, **SAME)
++
++
++def _loaded_in_place(fit, checkpoint, path='/ckpt/loaded.ckpt'):
++    """``checkpoint`` loaded into ``fit`` as the service's in-session load
++    applies it: the runtime's apply command on a session reporting
++    ``fit.config``. Returns the session."""
++    from test_checkpoint_load import _idle_session
++    session = _idle_session(completed=5)
++    session._context = fit
++    session._applied_config = dict(fit.config)
++    session._pending_checkpoint = (path, checkpoint)
++    command = spiral_runtime.ApplyCheckpointCommand(
++        session_generation=0, epoch=2, path=path)
++    session._run_checkpoint_apply(command)
++    assert command.error is None
++    return session
++
++
++def test_a_checkpoint_written_after_an_in_session_load_records_the_checkpoints_setting(
++        simulated_metal):
++    # A direct_lr=false checkpoint loaded into a resident direct_lr=true fit:
++    # the fit integrates the checkpoint's upsampled field, and a checkpoint
++    # (or autosave) written afterwards records the checkpoint's setting with
++    # it, not the pre-load session's, as the session's applied_config does.
++    off = _config(model_flow_field_direct_lr=False)
++    checkpoint = _Fit(_model(off), off)._checkpoint_payload(7)
++    assert checkpoint['flow_field_interpolant'] == 'upsampled'
++    fit = _Fit(_model(_config(), seed=99), _config())
++
++    session = _loaded_in_place(fit, checkpoint)
++
++    written = fit._checkpoint_payload(8)
++    assert written['flow_field_interpolant'] == 'upsampled'
++    for field in ('cfg', 'resolved_config'):
++        assert written[field]['model_flow_field_direct_lr'] is False
++    assert session._applied_config['model_flow_field_direct_lr'] is False
++    assert checkpoint_io.checkpoint_flow_interpolant(written) == ('upsampled', None)
++
++
++def test_an_autosave_after_an_in_session_load_honours_an_explicit_setting(
++        simulated_metal, tmp_path, capsys):
++    # A rebuild or resume that explicitly asks for direct sampling, the
++    # pre-load session's value, switches a checkpoint fitted upsampled to it
++    # (README: the configuration decides, logged as a warning). It does so for
++    # an autosave written after that checkpoint was loaded in session exactly
++    # as for the checkpoint itself: the autosave must not record the
++    # pre-load session's value and so hide the request.
++    off = _config(model_flow_field_direct_lr=False)
++    fitted = _model(off)
++    points = _points()
++    _, direct = _references(fitted.state_dict(), points)
++    loaded = _Fit(fitted, off)._checkpoint_payload(7)
++    fit = _Fit(_model(_config(), seed=99), _config())
++    _loaded_in_place(fit, loaded)
++    autosave = fit._checkpoint_payload(8)
++
++    for name, payload in (('loaded', loaded), ('autosave', autosave)):
++        path = tmp_path / f'{name}.ckpt'
++        torch.save(payload, path)
++        run = SimpleNamespace(z_begin=0, z_end=Z_SPAN,
++                              config={'model_flow_field_direct_lr': True})
++        config, _, overrides = spiral_runtime.merge_session_config(
++            str(path), run, warn=lambda warning: None)
++        config.update(overrides)
++        rebuilt = _Fit(_model(config, seed=99), config)
++        capsys.readouterr()
++        rebuilt.apply_checkpoint(checkpoint_io.load_checkpoint_cpu(path),
++                                 config_decides=True)
++        out = capsys.readouterr().out
++        assert ('WARNING: checkpoint flow field: model_flow_field_direct_lr is True '
++                'here and was False') in out, name
++        assert rebuilt.spiral_and_transform.flow_interpolant() == 'direct_lr', name
++        torch.testing.assert_close(
++            _surface(rebuilt.spiral_and_transform, points), direct, **SAME)
++
++
++def test_an_in_session_load_of_a_checkpoint_without_the_setting_keeps_the_fits(
++        simulated_metal):
++    # A checkpoint written before model_flow_field_direct_lr existed records
++    # no value to take: the fit keeps its own setting (and integrates the
++    # interpolant inferred for the checkpoint), as before.
++    legacy = _legacy(_model(_config()).state_dict(), _config())
++    del legacy['cfg']['model_flow_field_direct_lr']
++    legacy.update(completed_iterations=7, optimiser=None)
++    fit = _Fit(_model(_config(), seed=99), _config())
++    legacy['optimiser'] = fit.optimiser.state_dict()
++
++    session = _loaded_in_place(fit, legacy)
++
++    assert fit.config['model_flow_field_direct_lr'] is True
++    assert session._applied_config['model_flow_field_direct_lr'] is True
++    assert fit.spiral_and_transform.flow_interpolant() == 'upsampled'
++
++
++def test_every_load_of_a_legacy_cuda_checkpoint_says_it_is_inferred(simulated_metal, capsys):
++    cfg = _config()
++    session = _Fit(_model(cfg), cfg)
++    checkpoint = session._checkpoint_payload(7)
++    checkpoint.pop('flow_field_interpolant')
++    checkpoint['torch_cuda_rng_states'] = [torch.zeros(16, dtype=torch.uint8)]
++    capsys.readouterr()
++
++    session.apply_checkpoint(checkpoint)
++    session.apply_checkpoint(checkpoint)
++
++    assert capsys.readouterr().out.count('direct_lr (inferred, not recorded') == 2
++
++
++def test_a_checkpoint_of_another_field_type_is_left_to_the_preflight():
++    # A Cartesian checkpoint resumed into a fit configured with another field
++    # type: keeping its interpolant must not raise before the preflight
++    # reports the model-shaping mismatch.
++    cylindrical = _config(model_flow_field_type='cylindrical')
++    session = _Fit(_model(cylindrical), cylindrical)
++    checkpoint = _legacy(_model(_config()).state_dict(), _config(), mps=True)
++    session._keep_checkpoint_interpolant(checkpoint)
++    assert session.spiral_and_transform.flow_interpolant() is None
++    verdict = session.inspect_checkpoint(checkpoint)
++    assert not verdict.accepted
++    assert 'model_flow_field_type' in verdict.message()
++
++
++def test_a_one_cell_lattice_never_reaches_triton(monkeypatch):
++    # Triton's backward clamps its lower corner to size - 2 as Metal's does,
++    # which is -1 on a single-cell axis: it would read and add outside the
++    # lattice. Such lattices take the path they take without a kernel.
++    monkeypatch.delenv('FIT_SPIRAL_DIRECT_LR', raising=False)
++    monkeypatch.setattr(flow_triton, 'rk4_triton_available',
++                        lambda *tensors: True)
++    thin = _thin(0)
++    backend, reason, shape = flow_fields._fused_direct_backend(thin.flows[0], thin.flows[1])
++    assert backend is None and shape and '1 cell along z' in reason
++    assert thin.effective_interpolant() == 'upsampled'
++    monkeypatch.setenv('FIT_SPIRAL_DIRECT_LR', '1')
++    assert thin._resolve_interpolant(log=False) == ('direct_lr', flow_fields._EagerDirect)
++    wide = CartesianFlowField([12, 12, 12], spatial_scale_factor=6, direct_lr=True)
++    assert flow_fields._fused_direct_backend(wide.flows[0], wide.flows[1])[0] is flow_triton
++
++
++def test_the_winding_volume_seeds_integrate_the_checkpoint_s_interpolant(no_overrides, tmp_path):
++    # vesuvius' infer_winding_volume rebuilds the fitted model to place its
++    # seed rays: a CUDA checkpoint keeps its direct sampling on the CPU too.
++    import importlib.util
++    path = (Path(__file__).resolve().parents[2] / 'vesuvius/src/vesuvius/neural_tracing'
++            / 'winding_models/infer_winding_volume.py')
++    spec = importlib.util.spec_from_file_location('infer_winding_volume_under_test', path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    state = _model(_config()).state_dict()
++    umbilicus = _umbilicus_file(tmp_path)
++    seeds = {}
++    for name, extra in (('cuda', {}), ('direct', {'flow_field_interpolant': 'direct_lr'}),
++                        ('upsampled', {'flow_field_interpolant': 'upsampled'})):
++        checkpoint = {**_legacy(state, _config(), cuda=True), **extra}
++        torch.save(checkpoint, tmp_path / f'{name}.ckpt')
++        args = SimpleNamespace(fit_checkpoint=str(tmp_path / f'{name}.ckpt'),
++                               umbilicus=str(umbilicus), z_range=None,
++                               winding_range=(1, 3), winding_step=1, seed_spacing=8)
++        seeds[name] = module.build_seed_rays(args, device='cpu')['seed_xyz']
++    np = pytest.importorskip('numpy')
++    assert seeds['cuda'].shape == seeds['direct'].shape
++    np.testing.assert_allclose(seeds['cuda'], seeds['direct'], rtol=0, atol=1e-4)
++    assert seeds['cuda'].shape != seeds['upsampled'].shape or \
++        float(np.abs(seeds['cuda'] - seeds['upsampled']).max()) > 1e-3
++
++
++# --------------------------------------------------------------------------
++# One-cell lattice axes
++# --------------------------------------------------------------------------
++
++def _thin(axis, **kwargs):
++    # Fine lattice 6 cells long on `axis` (12 elsewhere), coarse at scale 6:
++    # one coarse cell on that axis, as the documented 100-slice window with no
++    # z margin gives along z.
++    resolution = [12, 12, 12]
++    resolution[axis] = 6
++    torch.manual_seed(11)
++    field = CartesianFlowField(resolution, spatial_scale_factor=6,
++                               num_stages=2, direct_lr=True, **kwargs)
++    with torch.no_grad():
++        field.flows[0].uniform_(-0.03, 0.03)
++        field.flows[1].uniform_(-0.012, 0.012)
++    return field
++
++
++def _train_and_export(field, device='cpu'):
++    field = field.to(device)
++    points = torch.rand(64, 3, generator=torch.Generator().manual_seed(2)).to(device)
++    y = points.clone().requires_grad_(True)
++    out = field.get_integrator()(y, 1.0 / 3, 3)
++    out.square().sum().backward()
++    field.apply_accumulated_field_grad()
++    with torch.no_grad():
++        exported = field.get_integrator()(points, 1.0 / 3, 3)
++    for tensor in (out, y.grad, field.flows[0].grad, field.flows[1].grad, exported):
++        assert torch.isfinite(tensor).all()
++    return out.detach().cpu(), exported.cpu()
++
++
++@pytest.mark.parametrize('axis', [0, 1, 2], ids=['z', 'y', 'x'])
++def test_a_one_cell_coarse_axis_falls_back_to_the_upsampled_field(
++        simulated_metal, axis, monkeypatch):
++    trained, exported = _train_and_export(_thin(axis))
++    assert _thin(axis).effective_interpolant() == 'upsampled'
++    monkeypatch.setenv('FIT_SPIRAL_METAL', '0')
++    eager, eager_exported = _train_and_export(_thin(axis))
++    torch.testing.assert_close(trained, eager, rtol=0, atol=0)
++    torch.testing.assert_close(exported, eager_exported, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize('axis', [0, 1, 2], ids=['z', 'y', 'x'])
++def test_an_explicit_direct_request_on_a_one_cell_lattice_integrates_eagerly(
++        simulated_metal, monkeypatch, capsys, axis):
++    # The way back to direct sampling where the kernels do not take the
++    # lattice: FIT_SPIRAL_DIRECT_LR=1 integrates it eagerly, says why, and
++    # places the reference integrator's points (one-cell axes included).
++    monkeypatch.setenv('FIT_SPIRAL_DIRECT_LR', '1')
++    field = _thin(axis)
++    assert field.effective_interpolant() == 'direct_lr'
++    capsys.readouterr()
++    trained, exported = _train_and_export(field)
++    assert '1 cell along ' + 'zyx'[axis] in capsys.readouterr().out
++    points = torch.rand(64, 3, generator=torch.Generator().manual_seed(2))
++    with torch.no_grad():
++        expected = reference_integrate(points, field.flows[0].detach(),
++                                       field.flows[1].detach(), 1.0, 1.0,
++                                       1.0 / 3, 3, False)
++    torch.testing.assert_close(exported, expected, rtol=0, atol=1e-6)
++    torch.testing.assert_close(trained, expected, rtol=0, atol=1e-6)
++
++
++def test_the_documented_narrow_window_trains_and_exports(simulated_metal):
++    # README "fit window": 100 slices with model_flow_bounds_z_margin 0 give
++    # six fine z cells and one coarse one at the default 16-voxel spacing.
++    cfg = _config(model_flow_bounds_radius=3200)
++    model = _model(cfg, z_begin=0, z_end=100)
++    assert model.flow_field.flows[0].shape[2] == 1
++    points = _points(z_begin=0, z_end=100)
++    spiral = model.get_slice_to_spiral_transform()(points)
++    spiral.square().mean().backward()
++    model.flow_field.apply_accumulated_field_grad()
++    assert torch.isfinite(model.flow_field.flows[0].grad).all()
++    assert torch.isfinite(_surface(model, points)).all()
++    assert model.flow_interpolant() == 'upsampled'
++
++
++# --------------------------------------------------------------------------
++# The same on a real Apple GPU
++# --------------------------------------------------------------------------
++
++@needs_mps
++@pytest.mark.parametrize('axis', [0, 1, 2], ids=['z', 'y', 'x'])
++def test_mps_one_cell_axis_falls_back_in_training_and_export(no_overrides, axis):
++    trained, exported = _train_and_export(_thin(axis), 'mps')
++    assert _thin(axis).to('mps').effective_interpolant() == 'upsampled'
++    assert torch.isfinite(trained).all() and torch.isfinite(exported).all()
++
++
++@needs_mps
++def test_mps_flattener_keeps_a_legacy_mps_checkpoints_upsampled_field(
++        no_overrides, tmp_path):
++    cfg = _config()
++    fitted = _model(cfg)
++    points = _points()
++    upsampled = _surface(_like(_config(model_flow_field_direct_lr=False),
++                               fitted.state_dict(), device='mps'), points)
++    checkpoint = _legacy(fitted.state_dict(), cfg, mps=True)
++    config = flatten_spiral_checkpoint._checkpoint_config(checkpoint)
++    rebuilt = flatten_spiral_checkpoint._build_model(
++        checkpoint, config, _umbilicus_file(tmp_path), torch.device('mps'))
++    torch.testing.assert_close(_surface(rebuilt, points), upsampled, **SAME)
++
++
++@needs_mps
++def test_mps_metal_and_eager_direct_sampling_place_one_surface(no_overrides, tmp_path):
++    # The same direct-LR checkpoint through Metal on MPS and through the eager
++    # integrator on the CPU: one surface, to float32 rounding.
++    cfg = _config()
++    fitted = _model(cfg)
++    points = _points()
++    checkpoint = _legacy(fitted.state_dict(), cfg, cuda=True)
++    config = flatten_spiral_checkpoint._checkpoint_config(checkpoint)
++    on_mps = flatten_spiral_checkpoint._build_model(
++        checkpoint, config, _umbilicus_file(tmp_path), torch.device('mps'))
++    on_cpu = _flattened(checkpoint, tmp_path)
++    assert on_mps.flow_interpolant() == on_cpu.flow_interpolant() == 'direct_lr'
++    torch.testing.assert_close(_surface(on_mps, points), _surface(on_cpu, points),
++                               **ACROSS_DEVICES)
+diff --git a/spiral-fitting/tests/test_gap_fused.py b/spiral-fitting/tests/test_gap_fused.py
+new file mode 100644
+index 000000000..1dd4f0149
+--- /dev/null
++++ b/spiral-fitting/tests/test_gap_fused.py
+@@ -0,0 +1,391 @@
++"""The fused gap-expander kernels against the eager path on the same device.
++
++gap_triton runs on CUDA and gap_metal on MPS. Each available backend runs
++GapExpandingTransform's forward map (_call) and inverse (_inverse), forward and
++backward, and must match the eager path within float32 tolerance: mapped
++points, point gradients, gap-logit gradients and the dr_per_winding gradient.
++The points cover the border clamps (z outside the logit lattice), the w == 0
++clip and radii past the outermost winding (the inverse's never-found case).
++
++Two float32 paths that sum in different orders cannot agree everywhere, and
++the comparison is built around where they cannot:
++- an inverse point whose radius lies within rounding of a winding radius can
++  be bracketed by neighbouring windings on the two paths, which moves its
++  whole gradient onto other logits. Such points (float64 radius within
++  0.05 voxel of a winding radius) are left out;
++- the bilinear logit sample's slope jumps across lattice cell edges, and a
++  sample within rounding of an edge may take either slope: a few points may
++  differ in the per-point quantities (at most 3 in 4096 measured);
++- the logit and dr_per_winding gradients each sum ~10^5 signed float32
++  terms, so they are compared against the terms' exact absolute sums
++  (_absolute_sums, float64), not the (cancelling) results, element by
++  element, and the logit gradient also as a whole (its projection on the
++  eager one).
++The tolerances are set from the largest spreads over 200 seeds of each case
++on MPS (GAP_FUSED_SEEDS=200 runs them; see LOGIT_TOL), and the eager path
++itself is as far from a float64 run as the kernel is. They were measured on
++MPS only: on CUDA the same bounds hold the Triton kernels to the eager path
++untried.
++"""
++import math
++import os
++
++import pytest
++import torch
++
++import gap_metal
++import gap_triton
++from transforms import (GapExpanderParams, GapExpandingTransform,
++                        get_theta_and_radii)
++
++CAPACITY = 40
++DR = 16.0
++MIN_Z, MAX_Z = 0.0, 240.0
++
++
++def _backends():
++    backends = []
++    if gap_triton._HAS_TRITON and torch.cuda.is_available():
++        backends.append(('cuda', 'FIT_SPIRAL_TRITON', gap_triton))
++    if torch.backends.mps.is_available():
++        backends.append(('mps', 'FIT_SPIRAL_METAL', gap_metal))
++    return backends
++
++
++BACKENDS = _backends()
++pytestmark = pytest.mark.skipif(
++    not BACKENDS, reason='needs CUDA with Triton, or MPS')
++
++
++SEEDS = range(1234, 1234 + int(os.environ.get('GAP_FUSED_SEEDS', '1')))
++# Tolerances of the accumulated gradients (see test_fused_gap_matches_eager),
++# against the largest spreads over 200 seeds of each case on MPS (torch 2.11;
++# the spread of CUDA's Triton kernels against its eager path was not measured
++# for these bounds):
++# - per logit element, |fused - eager| against the element's terms' absolute
++#   sum plus 1e-5 of the largest: up to 0.52. Two float32 orders do not
++#   agree on every element (a point past the outermost winding, for one,
++#   extrapolates its bracket and moved one element by 2.5% of its terms), so
++#   this bound catches misrouted contributions, not small biases;
++# - the projection of the fused logit gradient on the eager one: within
++#   5.4e-5 of 1, so 1e-3 catches a bias of 0.1% in the scatter;
++# - dr_per_winding, against its terms' absolute sum: up to 1.3e-5, so 4e-5.
++#   Where that sum cancels, a 1% error in the kernel's dr terms can hide
++#   below it (7 of 40 cases over 10 seeds), so dr_per_winding's gradient
++#   through a radial loss (_radial_loss) is compared too, against its own
++#   terms' absolute sum: up to 1.5e-5 over 800 cases, against at least
++#   8.8e-3 with that 1% error, so 2e-4.
++LOGIT_TOL, LOGIT_FLOOR = 1.0, 1e-5
++PROJECTION_TOL = 1e-3
++DR_TOL = 4e-5
++RADIAL_DR_TOL = 2e-4
++
++
++def _inputs(n, logit_std, seed=1234):
++    gen = torch.Generator().manual_seed(seed)
++    params = GapExpanderParams(
++        resolution=24, min_z=MIN_Z, max_z=MAX_Z, num_windings=CAPACITY,
++        dr_per_winding=DR)
++    logits = torch.randn(params.logits.shape, generator=gen) * logit_std
++    theta = torch.rand(n, generator=gen) * (2 * math.pi)
++    # windings -1 .. CAPACITY + 1: below the first and past the last
++    winding = torch.rand(n, generator=gen) * (CAPACITY + 2) - 1.0
++    radius = ((winding + theta / (2 * math.pi)) * DR).clamp(min=0.05)
++    z = torch.rand(n, generator=gen) * (MAX_Z - MIN_Z + 80.0) + MIN_Z - 40.0
++    points = torch.stack(
++        [z, radius * torch.sin(theta), radius * torch.cos(theta)], dim=-1)
++    weights = torch.randn(2, n, 3, generator=gen)
++    return logits, points, weights
++
++
++def _transform(device, truncate_frac, logits, dtype=torch.float32):
++    params = GapExpanderParams(
++        resolution=24, min_z=MIN_Z, max_z=MAX_Z, num_windings=CAPACITY,
++        dr_per_winding=DR).to(device=device, dtype=dtype)
++    with torch.no_grad():
++        params.logits.copy_(logits.to(device=device, dtype=dtype))
++    dr = torch.tensor(DR, device=device, dtype=dtype, requires_grad=True)
++    transform = GapExpandingTransform(
++        params, dr, MIN_Z, MAX_Z, gap_expander_lr_scale=0.3, min_gap=1.0,
++        softplus_bias=4.0, truncate_frac=truncate_frac)
++    return params, dr, transform
++
++
++def _unambiguous(truncate_frac, logits, points, margin=0.05):
++    # The points whose inverse bracket no float32 summation of the radii can
++    # change: float64 radius at least `margin` voxels from every winding radius.
++    _, _, transform = _transform('cpu', truncate_frac, logits, torch.float64)
++    with torch.no_grad():
++        p = points.double()
++        theta, radius, _ = get_theta_and_radii(p[..., 1:], transform.dr_per_winding)
++        radii = transform.get_transformed_winding_radii(theta, p[..., 0])
++    return (radii - radius[..., None]).abs().min(dim=-1).values >= margin
++
++
++def _absolute_sums(truncate_frac, logits, points, weights):
++    """Each accumulated gradient's terms' absolute sum, exactly, in float64.
++
++    Logits: an element's gradient sums g * w over every (point, winding)
++    sample whose bilinear corners include it, with g the loss gradient at
++    the sampled logit and w >= 0 the corner weight. Recording both maps'
++    samples, then backpropagating |g| through the same samples, gives the
++    sum of |g| * w per element. dr_per_winding: each point's loss term's
++    derivative by central differences, summed in absolute value.
++    """
++    params, _, transform = _transform('cpu', truncate_frac, logits, torch.float64)
++    x, w = points.double(), weights.double()
++    samples, sample = [], transform.get_logits_by_winding
++
++    def recording(theta, z):
++        out = sample(theta, z)
++        out.retain_grad()
++        samples.append((theta.detach(), z.detach(), out))
++        return out
++    transform.get_logits_by_winding = recording
++    ((transform._call(x) * w[0]).sum() + (transform._inverse(x) * w[1]).sum()).backward()
++    transform.get_logits_by_winding = sample
++    params.logits.grad = None
++    transform._pinned_scaled_logits = None   # its graph went with that backward
++    sum((sample(theta, z) * out.grad.abs()).sum()
++        for theta, z, out in samples).backward()
++    logits_sums = params.logits.grad.abs().reshape(-1)
++    terms = []
++    with torch.no_grad():
++        for step in (1e-6, -1e-6):
++            _, _, shifted = _transform('cpu', truncate_frac, logits, torch.float64)
++            shifted.dr_per_winding = torch.tensor(DR + step, dtype=torch.float64)
++            terms.append((shifted._call(x) * w[0]).sum(-1)
++                         + (shifted._inverse(x) * w[1]).sum(-1))
++    dr_sum = float(((terms[0] - terms[1]) / 2e-6).abs().sum())
++    return logits_sums, dr_sum
++
++
++def _run(device, truncate_frac, logit_std=0.01, n=4096, seed=1234, sums=False):
++    logits, points, weights = _inputs(n, logit_std, seed)
++    keep = _unambiguous(truncate_frac, logits, points)
++    points, weights = points[keep], weights[:, keep]
++    params, dr, transform = _transform(device, truncate_frac, logits)
++    x = points.to(device).requires_grad_(True)
++    mapped = transform._call(x)
++    restored = transform._inverse(x)
++    on_device = weights.to(device)
++    ((mapped * on_device[0]).sum() + (restored * on_device[1]).sum()).backward()
++    backend = transform._fused_gap(x, dr)
++    out = {
++        'mapped': mapped, 'restored': restored, 'grad_points': x.grad,
++        'grad_logits': params.logits.grad, 'grad_dr': dr.grad.reshape(1),
++    }
++    out = {k: v.detach().cpu() for k, v in out.items()}
++    out['radial_dr'] = _radial_dr(device, truncate_frac, logits, points)
++    if sums:
++        out['absolute_sums'] = _absolute_sums(truncate_frac, logits, points, weights)
++        out['radial_dr_sum'] = _radial_dr_sum(truncate_frac, logits, points)
++    return backend, out
++
++
++def _radial_loss(transform, x):
++    # The outward unit vector as the forward map's loss weight, its negation
++    # as the inverse's: the kernel's dr terms (gap derivative times the
++    # radius gradient) then share a sign, so a bias in them adds up instead
++    # of cancelling away as it can under random weights.
++    outward = torch.cat([torch.zeros_like(x[..., :1]),
++                         torch.nn.functional.normalize(x[..., 1:], dim=-1)], dim=-1)
++    return ((transform._call(x) * outward).sum(-1)
++            - (transform._inverse(x) * outward).sum(-1))
++
++
++def _radial_dr(device, truncate_frac, logits, points):
++    _, dr, transform = _transform(device, truncate_frac, logits)
++    _radial_loss(transform, points.to(device)).sum().backward()
++    return float(dr.grad)
++
++
++def _radial_dr_sum(truncate_frac, logits, points):
++    # The radial loss's dr_per_winding terms' absolute sum: each point's
++    # term by central differences, in float64.
++    terms = []
++    with torch.no_grad():
++        for step in (1e-6, -1e-6):
++            _, _, shifted = _transform('cpu', truncate_frac, logits, torch.float64)
++            shifted.dr_per_winding = torch.tensor(DR + step, dtype=torch.float64)
++            terms.append(_radial_loss(shifted, points.double()))
++    return float(((terms[0] - terms[1]) / 2e-6).abs().sum())
++
++
++# 0.01: the gaps stay within about 0.5-2x the nominal spacing, so some points
++# lie past the outermost winding. 0.7 drives the softplus into its tails.
++@pytest.mark.parametrize('seed', SEEDS)
++@pytest.mark.parametrize('logit_std', [0.01, 0.7])
++@pytest.mark.parametrize('truncate_frac', [None, 0.6])
++@pytest.mark.parametrize('device,switch,module', BACKENDS,
++                         ids=[b[0] for b in BACKENDS])
++def test_fused_gap_matches_eager(monkeypatch, device, switch, module,
++                                 truncate_frac, logit_std, seed):
++    monkeypatch.setenv(switch, '0')
++    eager_backend, eager = _run(device, truncate_frac, logit_std, seed=seed, sums=True)
++    monkeypatch.setenv(switch, '1')
++    fused_backend, fused = _run(device, truncate_frac, logit_std, seed=seed)
++    assert eager_backend is None
++    assert fused_backend is module
++
++    # Per point, as fractions of each quantity's largest magnitude. At most 4
++    # points may take the other slope at a lattice cell edge: over 200 seeds
++    # of each case at most 1, 3 and 2 points exceeded these tolerances.
++    for key, tol in (('mapped', 2e-4), ('restored', 2e-4),
++                     ('grad_points', 1e-4)):
++        error = (fused[key] - eager[key]).abs().max(dim=-1).values
++        outliers = int((error > tol * float(eager[key].abs().max())).sum())
++        assert outliers <= 4, f'{key}: {outliers} points over {tol}'
++    # The sums, element by element against their terms' absolute sums (plus
++    # a floor of LOGIT_FLOOR of the largest: an element whose whole sum is a
++    # rounding-sized corner weight of a sample on a cell edge), and the logit
++    # gradient as a whole by its projection on the eager one, which a bias
++    # in the scatter moves.
++    logits_sums, dr_sum = eager['absolute_sums']
++    fused_logits = fused['grad_logits'].reshape(-1).double()
++    eager_logits = eager['grad_logits'].reshape(-1).double()
++    bound = LOGIT_TOL * (logits_sums + LOGIT_FLOOR * logits_sums.max())
++    over = int(((fused_logits - eager_logits).abs() > bound).sum())
++    assert over == 0, f'{over} logit-gradient elements over their bound'
++    projection = float(fused_logits @ eager_logits / (eager_logits @ eager_logits))
++    assert abs(projection - 1.0) <= PROJECTION_TOL, projection
++    dr_error = float((fused['grad_dr'] - eager['grad_dr']).abs())
++    assert dr_error <= DR_TOL * dr_sum, (dr_error, dr_sum)
++    radial = abs(fused['radial_dr'] - eager['radial_dr'])
++    assert radial <= RADIAL_DR_TOL * eager['radial_dr_sum'], (radial, eager['radial_dr_sum'])
++
++
++@pytest.mark.parametrize('device,switch,module', BACKENDS,
++                         ids=[b[0] for b in BACKENDS])
++def test_fused_gap_accepts_no_points(device, switch, module):
++    # Called directly: the transform's own lerp fails on empty MPS tensors in
++    # torch 2.11, whatever computes the radii.
++    params = GapExpanderParams(
++        resolution=24, min_z=MIN_Z, max_z=MAX_Z, num_windings=CAPACITY,
++        dr_per_winding=DR).to(device)
++    logits = params.logits.reshape(params.logits.shape[-2:])
++    idx = params.winding_first_logit_idx.float().contiguous()
++    dr = torch.tensor(DR, device=device, requires_grad=True)
++    empty = torch.zeros(0, device=device, requires_grad=True)
++    consts = (float(idx[-1]), MIN_Z, MAX_Z, 1.0, 4.0, 4.0181499, 100.0)
++    r_in, r_out = module.gap_bracketing_radii(
++        empty, empty, logits, idx, consts[0], dr,
++        torch.zeros(0, dtype=torch.int64, device=device), None,
++        *consts[1:])
++    s_in, s_out, iw = module.gap_search_radii(
++        empty, empty, logits, idx, consts[0], dr, empty.detach(), None,
++        *consts[1:])
++    (r_in.sum() + r_out.sum() + s_in.sum() + s_out.sum()).backward()
++    assert r_in.shape == r_out.shape == s_in.shape == iw.shape == (0,)
++    assert float(params.logits.grad.abs().sum()) == 0.0
++    assert float(dr.grad) == 0.0
++
++
++def test_inputs_cover_the_inverse_never_found_case():
++    # The inverse's never-found branch (a radius past the outermost winding)
++    # needs such points; guard that coverage against input changes.
++    from transforms import get_theta_and_radii
++    logits, points, _ = _inputs(4096, 0.01)
++    params = GapExpanderParams(
++        resolution=24, min_z=MIN_Z, max_z=MAX_Z, num_windings=CAPACITY,
++        dr_per_winding=DR)
++    with torch.no_grad():
++        params.logits.copy_(logits)
++    dr = torch.tensor(DR)
++    transform = GapExpandingTransform(
++        params, dr, MIN_Z, MAX_Z, gap_expander_lr_scale=0.3, min_gap=1.0,
++        softplus_bias=4.0)
++    with torch.no_grad():
++        theta, radius, _ = get_theta_and_radii(points[..., 1:], dr)
++        radii = transform.get_transformed_winding_radii(theta, points[..., 0])
++    past = int((radius > radii[..., -1]).sum())
++    below = int((radius < radii[..., 0]).sum())
++    assert past >= 50 and below >= 50, (past, below)
++
++
++# The boundary reference is MPS's eager path: its border sample is built from
++# gathers that repeat the last row or column (flat there) and take the
++# one-sided slope on the first. On CUDA the eager path is grid_sample, which
++# gives no gradient on either boundary, and the Triton kernels keep the slope
++# on both: their boundary convention is not this one, so these run on MPS.
++needs_mps = pytest.mark.skipif(
++    not torch.backends.mps.is_available(),
++    reason="the boundary reference is MPS's eager path (gathers); CUDA's "
++           'grid_sample and the Triton kernels take other conventions there')
++
++
++# z exactly at max_z puts the logit lattice's row coordinate on its last row:
++# MPS's eager path gives z no gradient through the logits there, and the Metal
++# kernel must not either; z at min_z is the first row, where both take the
++# one-sided slope.
++@needs_mps
++@pytest.mark.parametrize('z', [MAX_Z, MIN_Z], ids=['upper', 'lower'])
++@pytest.mark.parametrize('truncate_frac', [None, 0.6])
++def test_fused_gap_gradient_at_the_z_boundaries_matches_eager(
++        monkeypatch, truncate_frac, z):
++    device, switch = 'mps', 'FIT_SPIRAL_METAL'
++    logits, points, weights = _inputs(1024, 0.7)
++    points[:, 0] = z
++    keep = _unambiguous(truncate_frac, logits, points)
++    points, weights = points[keep], weights[:, keep]
++    runs = {}
++    for flag in ('0', '1'):
++        monkeypatch.setenv(switch, flag)
++        runs[flag] = _run_points(device, truncate_frac, logits, points, weights)
++    eager, fused = runs['0'], runs['1']
++    # The z component, for every point (the slope choices at cell edges are
++    # along the winding axis, which only theta reaches).
++    scale = float(eager['grad_points'].abs().max())
++    torch.testing.assert_close(fused['grad_points'][:, 0],
++                               eager['grad_points'][:, 0],
++                               rtol=0, atol=1e-4 * scale)
++
++
++def _run_points(device, truncate_frac, logits, points, weights):
++    params, dr, transform = _transform(device, truncate_frac, logits)
++    x = points.to(device).requires_grad_(True)
++    weights = weights.to(device)
++    ((transform._call(x) * weights[0]).sum()
++     + (transform._inverse(x) * weights[1]).sum()).backward()
++    return {'grad_points': x.grad.detach().cpu(),
++            'grad_logits': params.logits.grad.detach().cpu()}
++
++
++@needs_mps
++def test_metal_gap_gradient_on_the_last_logit_column_matches_eager(monkeypatch):
++    # The last column, exactly. With dr_per_winding 2 and 5 windings the
++    # lattice has 6 columns, windings starting at [0, 1, 2, 4, 6]; at
++    # theta = 4 pi winding 2's column coordinate is 2 + 2 * (4 - 2) = 6, the
++    # last one, in float32 on both paths (the eager lerp gives 4 + 2). The
++    # bracketing winding 2 is the last one the backward walks.
++    monkeypatch.setenv('FIT_SPIRAL_METAL', '1')
++    params = GapExpanderParams(resolution=24, min_z=MIN_Z, max_z=MAX_Z,
++                               num_windings=5, dr_per_winding=2.0).to('mps')
++    assert params.winding_first_logit_idx.tolist() == [0, 1, 2, 4, 6]
++    with torch.no_grad():
++        params.logits.copy_(torch.randn(
++            params.logits.shape, generator=torch.Generator().manual_seed(5)) * 0.7)
++    dr = torch.tensor(2.0, device='mps')
++    z = torch.tensor([50.0, 100.0, 150.0], device='mps')   # off the row edges
++    iw = torch.full((3,), 2, dtype=torch.int64, device='mps')
++    grads = {}
++    for path in ('fused', 'eager'):
++        # One transform per path: it caches the pinned logits' graph.
++        transform = GapExpandingTransform(
++            params, dr, MIN_Z, MAX_Z, gap_expander_lr_scale=0.3, min_gap=0.5,
++            softplus_bias=4.0)
++        consts = transform._triton_consts()
++        theta = torch.full((3,), 4 * math.pi, device='mps', requires_grad=True)
++        if path == 'fused':
++            r_in, r_out = gap_metal.gap_bracketing_radii(
++                theta, z, transform._get_pinned_scaled_logits(), consts['idx'],
++                consts['idx_total'], dr, iw, None, consts['min_z'],
++                consts['max_z'], consts['min_gap'], consts['softplus_bias'],
++                consts['softplus_denominator'], consts['softplus_scale'])
++        else:
++            radii = transform.get_transformed_winding_radii(theta, z)
++            r_in = radii.gather(-1, iw[:, None]).squeeze(-1)
++            r_out = radii.gather(-1, (iw + 1)[:, None]).squeeze(-1)
++        (r_in * 0.3 + r_out * 1.7).sum().backward()
++        grads[path] = theta.grad.cpu()
++    torch.testing.assert_close(grads['fused'], grads['eager'], rtol=1e-5, atol=1e-5)
+diff --git a/spiral-fitting/tests/test_spiral_service_v2.py b/spiral-fitting/tests/test_spiral_service_v2.py
+index 3fef004f2..c7bff3fbd 100644
+--- a/spiral-fitting/tests/test_spiral_service_v2.py
++++ b/spiral-fitting/tests/test_spiral_service_v2.py
+@@ -1301,6 +1301,25 @@ class BindingOwnershipTests(unittest.TestCase):
+             self.state.session_request["paths"]["checkpoint"], str(checkpoint))
+         self.assertEqual(self.state.session_revision, revision + 1)
+ 
++    def test_an_in_place_load_leaves_the_checkpoint_owned_config_to_it(self):
++        # The loaded checkpoint decides its flow interpolant from now on. The
++        # canonical request a rebuild resumes it from must not restate the
++        # pre-load session's model_flow_field_direct_lr over the checkpoint's
++        # stored one; everything else the session ran is kept.
++        _attach_fake_session(self.state, self.output, VOLUME)
++        before = dict(self.state.session_request["run"]["config"])
++        self.assertIn("model_flow_field_direct_lr", before)
++        checkpoint = self.output / "uploaded-checkpoints" / "a.ckpt"
++        checkpoint.parent.mkdir(parents=True, exist_ok=True)
++        checkpoint.write_bytes(b"PK\x03\x04checkpoint")
++
++        self.state.load_checkpoint({"uploaded_checkpoint": str(checkpoint)})
++
++        after = self.state.session_request["run"]["config"]
++        self.assertNotIn("model_flow_field_direct_lr", after)
++        before.pop("model_flow_field_direct_lr")
++        self.assertEqual(after, before)
++
+     def test_a_refused_checkpoint_is_a_conflict_and_changes_nothing(self):
+         session = _attach_fake_session(self.state, self.output, VOLUME)
+         session.load_refusal = "checkpoint model z-domain [0, 10) is not..."
+diff --git a/spiral-fitting/transforms.py b/spiral-fitting/transforms.py
+index ef4e1a713..5fa70daec 100644
+--- a/spiral-fitting/transforms.py
++++ b/spiral-fitting/transforms.py
+@@ -10,6 +10,7 @@ import pyro.distributions
+ from einops import rearrange
+ 
+ import flow_grad_smoothing
++import gap_metal
+ import gap_triton
+ import sample_spiral
+ from flow_fields import (
+@@ -147,7 +148,7 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
+         return self._pinned_scaled_logits
+ 
+     def _triton_consts(self):
+-        # Constants for the fused gap_triton kernels, cached on the (long
++        # Constants for the fused gap kernels, cached on the (long
+         # lived) params module so float() conversions of tensor scalars do not
+         # sync the GPU once per training iteration.
+         consts = getattr(self.params, '_triton_consts', None)
+@@ -167,9 +168,17 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
+             self.params._triton_consts = consts
+         return consts
+ 
+-    def _use_triton(self, input_zyx, dr):
+-        return isinstance(dr, torch.Tensor) and gap_triton.gap_triton_available(
+-            input_zyx, self.params.logits, dr)
++    def _fused_gap(self, input_zyx, dr):
++        # The fused-kernel module for these tensors: gap_triton on CUDA,
++        # gap_metal on MPS, or None for the eager path.
++        if not isinstance(dr, torch.Tensor):
++            return None
++        tensors = (input_zyx, self.params.logits, dr)
++        if gap_triton.gap_triton_available(*tensors):
++            return gap_triton
++        if gap_metal.gap_metal_available(*tensors):
++            return gap_metal
++        return None
+ 
+     def get_transformed_winding_radii(self, theta, z):
+         # This returns the sequence of winding radii (true, not shifted) for the radials given by theta and z
+@@ -233,9 +242,10 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
+         theta, original_radius, inner_winding, _ = get_bounding_windings(input_zyx[..., 1:], self.dr_per_winding)
+         num_windings = len(self.params.num_by_winding)
+         inner_winding_clipped = inner_winding.to(torch.int64).clip(min=0, max=num_windings - 2)
+-        if self._use_triton(input_zyx, self.dr_per_winding):
++        fused = self._fused_gap(input_zyx, self.dr_per_winding)
++        if fused is not None:
+             consts = self._triton_consts()
+-            transformed_inner_radius, transformed_outer_radius = gap_triton.gap_bracketing_radii(
++            transformed_inner_radius, transformed_outer_radius = fused.gap_bracketing_radii(
+                 theta, input_zyx[..., 0], self._get_pinned_scaled_logits(),
+                 consts['idx'], consts['idx_total'], self.dr_per_winding,
+                 inner_winding_clipped, self.truncate_frac,
+@@ -257,9 +267,10 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
+ 
+     def _inverse(self, input_zyx):
+         theta, transformed_radius, _ = get_theta_and_radii(input_zyx[..., 1:], self.dr_per_winding)
+-        if self._use_triton(input_zyx, self.dr_per_winding):
++        fused = self._fused_gap(input_zyx, self.dr_per_winding)
++        if fused is not None:
+             consts = self._triton_consts()
+-            transformed_inner_radius, transformed_outer_radius, inner_winding_clipped = gap_triton.gap_search_radii(
++            transformed_inner_radius, transformed_outer_radius, inner_winding_clipped = fused.gap_search_radii(
+                 theta, input_zyx[..., 0], self._get_pinned_scaled_logits(),
+                 consts['idx'], consts['idx_total'], self.dr_per_winding,
+                 transformed_radius, self.truncate_frac,
+@@ -467,6 +478,25 @@ class SpiralAndTransform(nn.Module):
+             maybe_flip = [pyro.distributions.transforms.AffineTransform(loc=0., scale=_acw_flip_scale(self.device))]
+         return gap_expander, maybe_flip, diffeomorphism, truncate_frac
+ 
++    def flow_interpolant(self):
++        """The interpolant the flow field integrates ('direct_lr' or
++        'upsampled'; see CartesianFlowField.effective_interpolant), or None
++        for the field types that have only one."""
++        effective = getattr(self.flow_field, 'effective_interpolant', None)
++        return None if effective is None else effective()
++
++    def pin_flow_interpolant(self, interpolant):
++        """Integrate the interpolant a checkpoint was fitted with
++        (checkpoint_io.checkpoint_flow_interpolant); None leaves the choice to
++        the configuration."""
++        pin = getattr(self.flow_field, 'pin_interpolant', None)
++        if pin is not None:
++            pin(interpolant)
++        elif interpolant is not None:
++            raise ValueError(
++                f'{type(self.flow_field).__name__} has a single interpolant; '
++                f'a checkpoint cannot ask for {interpolant!r}')
++
+     def get_slice_to_spiral_transform(self, truncate_at_step=None, shared=None):
+         # `shared` optionally supplies the (dr_per_winding, scaled_linear_logits,
+         # pinned_scaled_gap_logits) triple from get_shared_transform_tensors(),
+diff --git a/vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py b/vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py
+index 9f0172fba..609252ac3 100644
+--- a/vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py
++++ b/vesuvius/src/vesuvius/neural_tracing/winding_models/infer_winding_volume.py
+@@ -672,6 +672,7 @@ def build_seed_rays(args, device="cuda:0"):
+     from transforms import SpiralAndTransform
+     from umbilicus import json_umbilicus_z_to_yx
+     from sample_spiral import get_spiral_yxs
++    from checkpoint_io import checkpoint_flow_interpolant
+ 
+     checkpoint = _load_checkpoint_cfg(args.fit_checkpoint)
+     cfg = dict(checkpoint["cfg"])
+@@ -731,6 +732,11 @@ def build_seed_rays(args, device="cuda:0"):
+             checkpoint.get("spiral_outward_sense") or "CW"),
+     ).to(device)
+     model.load_state_dict(checkpoint["spiral_and_transform"])
++    # The surface the fit placed: its interpolant, as the fitter keeps it.
++    interpolant, note = checkpoint_flow_interpolant(checkpoint)
++    model.pin_flow_interpolant(interpolant)
++    if note:
++        print(f"checkpoint flow field: {interpolant} ({note})", flush=True)
+     model.eval()
+ 
+     if args.winding_range:
+diff --git a/volume-cartographer/apps/VC3D/SpiralPanel.cpp b/volume-cartographer/apps/VC3D/SpiralPanel.cpp
+index 8391d41b6..a543cb3d0 100644
+--- a/volume-cartographer/apps/VC3D/SpiralPanel.cpp
++++ b/volume-cartographer/apps/VC3D/SpiralPanel.cpp
+@@ -1354,6 +1354,13 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
+             [this](const QString& hostPath, qint64 iteration) {
+                 _applyingResolution = true;
+                 setSessionCheckpoint(hostPath);
++                // The loaded checkpoint decides its checkpoint-owned keys
++                // (its flow interpolant) from now on. Keeping the pre-load
++                // session's values here would send them back with the next
++                // Rebuild Fit, over the checkpoint's.
++                _attachedAdvancedConfig =
++                    vc3d::spiralConfigWithoutCheckpointOwnedKeys(
++                        _attachedAdvancedConfig);
+                 _advancedProfiles->setSessionDefaultLabel(tr("Checkpoint"));
+                 _advancedProfiles->setSessionDefault(_attachedAdvancedConfig);
+                 _advancedProfiles->showSessionDefault();
+@@ -1363,7 +1370,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
+                 // form. Adopt the canonical checkpoint path without adopting
+                 // those pending edits as the session baseline.
+                 _loadedSessionRequest =
+-                    vc3d::spiralSessionRequestWithCheckpoint(
++                    vc3d::spiralSessionRequestAfterInPlaceLoad(
+                         _loadedSessionRequest, hostPath);
+                 refreshReloadRequired();
+                 _warnings->setText(
+diff --git a/volume-cartographer/apps/VC3D/SpiralSessionSync.hpp b/volume-cartographer/apps/VC3D/SpiralSessionSync.hpp
+index 7c3895f13..46dc58721 100644
+--- a/volume-cartographer/apps/VC3D/SpiralSessionSync.hpp
++++ b/volume-cartographer/apps/VC3D/SpiralSessionSync.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <QJsonObject>
+ #include <QSet>
++#include <QStringList>
+ 
+ namespace vc3d {
+ 
+@@ -24,6 +25,41 @@ inline QJsonObject spiralSessionRequestWithCheckpoint(
+     return request;
+ }
+ 
++// Configuration keys a checkpoint loaded into the resident fit decides from
++// then on, whatever the session's own value. The fit keeps integrating the
++// flow interpolant the checkpoint was fitted with, so the pre-load session's
++// model_flow_field_direct_lr no longer describes it. The service drops these
++// keys from its canonical request at the load and reports the checkpoint's
++// values in applied_config.
++inline QStringList spiralCheckpointOwnedConfigKeys()
++{
++    return {QStringLiteral("model_flow_field_direct_lr")};
++}
++
++inline QJsonObject spiralConfigWithoutCheckpointOwnedKeys(QJsonObject config)
++{
++    for (const QString& key : spiralCheckpointOwnedConfigKeys())
++        config.remove(key);
++    return config;
++}
++
++// The session request after a checkpoint was loaded into the resident fit:
++// it resumes from that checkpoint, and leaves the checkpoint-owned keys out
++// so that a later rebuild takes the checkpoint's stored values instead of
++// restating the pre-load session's.
++inline QJsonObject spiralSessionRequestAfterInPlaceLoad(
++    QJsonObject request, const QString& checkpoint)
++{
++    request = spiralSessionRequestWithCheckpoint(request, checkpoint);
++    QJsonObject run = request.value(QStringLiteral("run")).toObject();
++    if (run.contains(QStringLiteral("config"))) {
++        run[QStringLiteral("config")] = spiralConfigWithoutCheckpointOwnedKeys(
++            run.value(QStringLiteral("config")).toObject());
++        request[QStringLiteral("run")] = run;
++    }
++    return request;
++}
++
+ inline QJsonObject spiralCheckpointInitializationRequest(
+     QJsonObject request, const QString& checkpoint)
+ {
+diff --git a/volume-cartographer/apps/VC3D/test/test_spiral_reload_comparison.cpp b/volume-cartographer/apps/VC3D/test/test_spiral_reload_comparison.cpp
+index 188240fdf..5894d99f0 100644
+--- a/volume-cartographer/apps/VC3D/test/test_spiral_reload_comparison.cpp
++++ b/volume-cartographer/apps/VC3D/test/test_spiral_reload_comparison.cpp
+@@ -68,6 +68,65 @@ private slots:
+                 != vc3d::normalizedSpiralReloadRequest(adopted, {}, {}));
+     }
+ 
++    void InPlaceCheckpointLoadLeavesTheInterpolantToTheCheckpoint()
++    {
++        // The request the panel adopted for a resident fit built with the
++        // Default profile: the complete expanded configuration, including
++        // the session's own model_flow_field_direct_lr.
++        const QJsonObject config{
++            {"model_flow_field_direct_lr", true},
++            {"model_num_flow_stages", 9},
++            {"optimizer_learning_rate", 3e-5},
++        };
++        const QJsonObject loaded{
++            {"paths", QJsonObject{{"checkpoint", ""},
++                                  {"verified_patches", "/patches"}}},
++            {"run", QJsonObject{{"z_begin", 4000}, {"z_end", 17000},
++                                {"config", config}}},
++        };
++
++        const QJsonObject adopted =
++            vc3d::spiralSessionRequestAfterInPlaceLoad(
++                loaded, QStringLiteral("/checkpoints/loaded.ckpt"));
++
++        QCOMPARE(adopted["paths"].toObject()["checkpoint"].toString(),
++                 QStringLiteral("/checkpoints/loaded.ckpt"));
++        QCOMPARE(adopted["paths"].toObject()["verified_patches"].toString(),
++                 QStringLiteral("/patches"));
++        QCOMPARE(adopted["run"].toObject()["z_begin"].toInt(), 4000);
++        const QJsonObject adoptedConfig =
++            adopted["run"].toObject()["config"].toObject();
++        // The checkpoint decides its interpolant: a later rebuild must not
++        // restate the pre-load session's value over the checkpoint's.
++        QVERIFY(!adoptedConfig.contains("model_flow_field_direct_lr"));
++        // Everything else the session ran is kept as it was.
++        QCOMPARE(adoptedConfig["model_num_flow_stages"].toInt(), 9);
++        QCOMPARE(adoptedConfig["optimizer_learning_rate"].toDouble(), 3e-5);
++
++        // The Default profile's rebuild request is built from the attached
++        // configuration, which the load reduces the same way.
++        const QJsonObject attached =
++            vc3d::spiralConfigWithoutCheckpointOwnedKeys(config);
++        QVERIFY(!attached.contains("model_flow_field_direct_lr"));
++        QCOMPARE(attached.size(), config.size() - 1);
++        QJsonObject rebuild = adopted;
++        QJsonObject run = rebuild["run"].toObject();
++        run["config"] = attached;
++        rebuild["run"] = run;
++        // Nothing the user edited: the panel reports no pending change.
++        QCOMPARE(vc3d::normalizedSpiralReloadRequest(rebuild, {}, {}),
++                 vc3d::normalizedSpiralReloadRequest(adopted, {}, {}));
++
++        // A request without a config block gains none.
++        const QJsonObject sparse{
++            {"paths", QJsonObject{{"checkpoint", ""}}},
++            {"run", QJsonObject{{"z_begin", 4000}}},
++        };
++        QVERIFY(!vc3d::spiralSessionRequestAfterInPlaceLoad(
++                     sparse, QStringLiteral("/c.ckpt"))["run"]
++                     .toObject().contains("config"));
++    }
++
+     void RunConfigurationContainsOnlyRunBoundaryFields()
+     {
+         const QJsonObject editorConfig{
