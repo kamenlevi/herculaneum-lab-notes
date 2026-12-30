@@ -42,6 +42,7 @@ fools it, three small tools you can use at once, and 30 patches for the Challeng
 | **366 tests with their questions, results and limits.** 46 worked, 132 worked in part, 78 did not work, 74 showed nothing sure. | Most were counted once | [all-tests](all-tests) |
 
 Made ink, and what it teaches a reader, is in [synthetic-ink](https://github.com/kamenlevi/synthetic-ink). The way from one traced sheet to the next is in [sheet-step](https://github.com/kamenlevi/sheet-step).
+598 more tests, about unrolling and about the scans themselves, are in [unrolling-studies](unrolling-studies).
 
 ## The tools
 
